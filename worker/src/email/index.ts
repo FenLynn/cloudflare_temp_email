@@ -11,6 +11,7 @@ import { extractEmailInfo } from "./ai_extract";
 import { forwardEmail } from "./forward";
 import { EmailRuleSettings } from "../models";
 import { CONSTANTS } from "../constants";
+import { ensureMailEvents, dispatchMailEvents } from "../mail-events";
 
 
 async function email(message: ForwardableEmailMessage, env: Bindings, ctx: ExecutionContext) {
@@ -65,7 +66,8 @@ async function email(message: ForwardableEmailMessage, env: Bindings, ctx: Execu
     const message_id = message.headers.get("Message-ID");
     // save email
     try {
-        const { success } = await env.DB.prepare(
+        if (env.MAIL_EVENTS_ENABLED === true || env.MAIL_EVENTS_ENABLED === 'true') await ensureMailEvents(env);
+        const { success, meta } = await env.DB.prepare(
             `INSERT INTO raw_mails (source, address, raw, message_id) VALUES (?, ?, ?, ?)`
         ).bind(
             message.from, message.to, parsedEmailContext.rawEmail, message_id
@@ -73,10 +75,17 @@ async function email(message: ForwardableEmailMessage, env: Bindings, ctx: Execu
         if (!success) {
             message.setReject(`Failed save message to ${message.to}`);
             console.error(`Failed save message from ${message.from} to ${message.to}`);
+            return;
         }
+        // Do not await calendar/provider work on the inbound mail path. The
+        // outbox was inserted atomically with this message, so a failed RPC is
+        // recoverable by the Dashboard's existing 15-minute clock.
+        ctx.waitUntil(dispatchMailEvents(env, Number(meta.last_row_id)).catch(() => console.error('Mail event dispatch failed')));
     }
     catch (error) {
         console.error("save email error", error);
+        message.setReject('Mailbox temporarily unavailable');
+        return;
     }
 
     // forward email

@@ -4,8 +4,10 @@ import { CONSTANTS } from './constants'
 import { getJsonSetting } from './utils';
 import { CleanupSettings } from './models';
 import { executeCustomSqlCleanup } from './admin_api/cleanup_api';
+import { dispatchMailEvents } from './mail-events';
 
 export async function scheduled(event: ScheduledEvent, env: Bindings, ctx: any) {
+    ctx.waitUntil(dispatchMailEvents(env).catch(() => console.error('Mail event retry failed')));
     console.log("Scheduled event: ", event);
     const autoCleanupSetting = await getJsonSetting<CleanupSettings>(
         { env: env, } as Context<HonoCustomType>,

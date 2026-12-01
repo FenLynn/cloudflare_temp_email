@@ -3,6 +3,9 @@ main = "src/worker.ts"
 compatibility_date = "2025-04-01"
 compatibility_flags = [ "nodejs_compat" ]
 keep_vars = true
+# Optional Dashboard mail automations: set MAIL_EVENTS_ENABLED = true in [vars]
+# and add [[services]] with binding = "DASHBOARD_MAIL_EVENTS",
+# service = "sci-worker", entrypoint = "MailAutomationEntrypoint".
 # if you want use custom_domain, you need to add routes
 # routes = [
 # 	{ pattern = "temp-email-api.xxxxx.xyz", custom_domain = true },

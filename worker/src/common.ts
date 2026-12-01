@@ -658,7 +658,7 @@ export async function triggerAnotherWorker(
         }
 
         if (!keywords.some(keyword => keyword && parsedTextLowercase.includes(keyword.toLowerCase()))) {
-            console.log(`worker.binding = ${bindingName} not match keywords, parsedText = ${parsedText}`);
+            console.log(`worker.binding = ${bindingName} not matched`);
             continue;
         }
         try {
@@ -671,7 +671,7 @@ export async function triggerAnotherWorker(
                 bodyObj.headers = headerObj
             }
             const requestBody = JSON.stringify(bodyObj);
-            console.log(`exec worker , binding = ${bindingName} , requestBody = ${requestBody}`);
+            console.log(`exec worker , binding = ${bindingName}`);
             await method(requestBody);
         } catch (e1) {
             console.error(`execute method = ${methodName} error`, e1);

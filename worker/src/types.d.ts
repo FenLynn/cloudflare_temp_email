@@ -12,6 +12,8 @@ type Bindings = {
     SEND_MAIL: any
     ASSETS: Fetcher
     AI: Ai
+    MAIL_EVENTS_ENABLED?: string | boolean
+    DASHBOARD_MAIL_EVENTS?: { accept(event: { id: string; mailId: number; recipient: string; messageId: string; receivedAt: string }): Promise<{ ok: boolean }> }
 
     // config
     DEFAULT_LANG: string | undefined

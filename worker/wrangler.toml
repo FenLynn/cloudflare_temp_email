@@ -118,6 +118,7 @@ ENABLE_AUTO_REPLY = false
 # REMOVE_ALL_ATTACHMENT = true
 # AI email extraction, automatically extract verification codes, auth links, etc.
 ENABLE_AI_EMAIL_EXTRACT = true
+MAIL_EVENTS_ENABLED = true
 # AI model name, choose from https://developers.cloudflare.com/workers-ai/models/#text-generation
 AI_EXTRACT_MODEL = "@cf/meta/llama-3.1-8b-instruct"
 # Calling other woker to process email
@@ -167,3 +168,8 @@ binding = "AI"
 # [[services]]
 # binding = "AUTH_INBOX"
 # service = "auth-inbox"
+
+[[services]]
+binding = "DASHBOARD_MAIL_EVENTS"
+service = "sci-worker"
+entrypoint = "MailAutomationEntrypoint"
