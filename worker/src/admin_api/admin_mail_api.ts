@@ -1,5 +1,6 @@
 import { Context } from "hono";
 import { commonParseMail, handleListQuery } from "../common";
+import { extractMailLinks } from "../mail-links";
 
 type MailNotificationRow = {
     id: number;
@@ -202,6 +203,7 @@ export const getMailMessages = async (
             recipient: normalizeWhitespace(row.address || ""),
             subject: normalizeWhitespace(parsed?.subject || ""),
             text,
+            links: extractMailLinks(parsed?.html || ""),
             createdAt: row.created_at || "",
         };
     }));
@@ -234,6 +236,7 @@ export const getMailMessage = async (
         recipient: normalizeWhitespace(row.address || ""),
         subject: normalizeWhitespace(parsed?.subject || ""),
         text,
+        links: extractMailLinks(parsed?.html || ""),
         createdAt: row.created_at || "",
         hasAttachments: Boolean(parsed?.attachments?.length),
         attachmentCount: Array.isArray(parsed?.attachments) ? parsed.attachments.length : 0,
