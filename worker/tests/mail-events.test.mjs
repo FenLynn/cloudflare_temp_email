@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { ensureMailEvents, dispatchMailEvents, listPendingMailEvents, acknowledgeMailEvent, readMailEventReference } from '../src/mail-events.ts';
+import { ensureMailEvents, dispatchMailEvents, listPendingMailEvents, acknowledgeMailEvent, readMailEventReference, markMailEventRead } from '../src/mail-events.ts';
+import { MAIL_READ_MATCH } from '../src/mail-read-state.ts';
 
 function fixture(t) {
   const db = new DatabaseSync(':memory:'); t.after(() => db.close());
@@ -30,4 +31,18 @@ test('delivery failure persists, acknowledgement completes it, and deleted mail 
   await acknowledgeMailEvent(env, event.id); assert.equal((await listPendingMailEvents(env)).items.length, 0);
   db.exec("DELETE FROM raw_mails WHERE id=1; INSERT INTO raw_mails(id,address,message_id) VALUES(1,'owner@example.com','<different>')");
   assert.equal(await readMailEventReference(env, event.id), null);
+});
+
+test('reading a handled event preserves unrelated unread mail and cannot read a replacement row', async t => {
+  const { db, env } = fixture(t); await ensureMailEvents(env);
+  db.exec("INSERT INTO raw_mails(id,address,message_id) VALUES(1,'owner@example.com','<unrelated>'),(2,'owner@example.com','<handled>')");
+  const event = (await listPendingMailEvents(env)).items.find(item => item.mailId === 2);
+  assert.equal((await markMailEventRead(env, 'invalid')).ok, false);
+  assert.equal((await markMailEventRead(env, event.id)).ok, true);
+  assert.equal((await markMailEventRead(env, event.id)).ok, true, 'retry is idempotent');
+  const unread = () => db.prepare(`SELECT m.id FROM raw_mails m WHERE NOT EXISTS(SELECT 1 FROM dashboard_mail_reads r WHERE ${MAIL_READ_MATCH}) ORDER BY m.id`).all().map(row => row.id);
+  assert.deepEqual(unread(), [1]);
+  db.exec("DELETE FROM raw_mails WHERE id=2; INSERT INTO raw_mails(id,address,message_id) VALUES(2,'owner@example.com','<replacement>')");
+  assert.equal((await markMailEventRead(env, event.id)).ok, false);
+  assert.deepEqual(unread(), [1, 2]);
 });

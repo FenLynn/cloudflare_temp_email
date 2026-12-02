@@ -1,6 +1,7 @@
 import { Context } from "hono";
 import { commonParseMail, handleListQuery } from "../common";
 import { extractMailLinks } from "../mail-links";
+import { ensureMailReadState, MAIL_READ_MATCH } from "../mail-read-state";
 
 type MailNotificationRow = {
     id: number;
@@ -9,6 +10,7 @@ type MailNotificationRow = {
     raw: string | null;
     metadata: string | null;
     created_at: string | null;
+    read_at?: string | null;
 };
 
 type MailMessageRow = MailNotificationRow & { message_id?: string | null };
@@ -125,6 +127,7 @@ const buildNotification = async (row: MailNotificationRow) => {
         subject,
         snippet: text.slice(0, MAX_SNIPPET_LENGTH),
         receivedAt: row.created_at || "",
+        ...(row.read_at ? { readAt: row.read_at } : {}),
         verificationCode: extractVerificationCode(subject, text, row.metadata),
         hasAttachments,
         isComplex,
@@ -136,10 +139,12 @@ export const getMailNotifications = async (
     requestedLimit: unknown = DEFAULT_NOTIFICATION_LIMIT
 ) => {
     const limit = parseNotificationLimit(requestedLimit);
+    await ensureMailReadState(env);
     const [{ results }, countRow] = await Promise.all([
         env.DB.prepare(
-            `SELECT id, source, address, raw, metadata, created_at
-             FROM raw_mails ORDER BY id DESC LIMIT ?`
+            `SELECT m.id, m.source, m.address, m.raw, m.metadata, m.created_at, r.read_at
+             FROM raw_mails m LEFT JOIN dashboard_mail_reads r ON ${MAIL_READ_MATCH}
+             ORDER BY m.id DESC LIMIT ?`
         ).bind(limit).all<MailNotificationRow>(),
         env.DB.prepare(`SELECT COUNT(*) AS count FROM raw_mails`).first<{ count: number }>(),
     ]);
@@ -159,11 +164,13 @@ export const getMailNotificationStatus = async (
 ) => {
     const parsedSeenId = Number.parseInt(String(requestedSeenId || ""), 10);
     const seenId = Number.isFinite(parsedSeenId) && parsedSeenId > 0 ? parsedSeenId : 0;
+    await ensureMailReadState(env);
     const [latestRow, countRow, unreadRow] = await Promise.all([
         env.DB.prepare(`SELECT id FROM raw_mails ORDER BY id DESC LIMIT 1`).first<{ id: number }>(),
         env.DB.prepare(`SELECT COUNT(*) AS count FROM raw_mails`).first<{ count: number }>(),
         seenId
-            ? env.DB.prepare(`SELECT COUNT(*) AS count FROM raw_mails WHERE id > ?`)
+            ? env.DB.prepare(`SELECT COUNT(*) AS count FROM raw_mails m WHERE m.id > ?
+                AND NOT EXISTS(SELECT 1 FROM dashboard_mail_reads r WHERE ${MAIL_READ_MATCH})`)
                 .bind(seenId).first<{ count: number }>()
             : Promise.resolve({ count: 0 }),
     ]);

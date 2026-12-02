@@ -18,7 +18,7 @@ import { scheduled } from './scheduled';
 import { getPasswords, getBooleanValue, getStringArray, checkIsAdmin } from './utils';
 import { checkAccessControl } from './ip_blacklist';
 import { getMailNotifications, getMailNotificationStatus, getMailMessages, getMailMessage } from './admin_api/admin_mail_api';
-import { listPendingMailEvents, acknowledgeMailEvent, readMailEventReference, mailEventStatus } from './mail-events';
+import { listPendingMailEvents, acknowledgeMailEvent, readMailEventReference, markMailEventRead, mailEventStatus } from './mail-events';
 
 const API_PATHS = [
 	"/api/",
@@ -284,6 +284,7 @@ app.get('/health_check', health_check)
 app.all('/*', async c => c.text("Not Found", 404))
 
 export class DashboardMailEntrypoint extends WorkerEntrypoint<Bindings> {
+	async markEventRead(id: string) { return markMailEventRead(this.env, id); }
 	async getPendingEvents(limit = 20) { return listPendingMailEvents(this.env, limit); }
 	async acknowledgeEvent(id: string) { return acknowledgeMailEvent(this.env, id); }
 	async getEventStatus() { return mailEventStatus(this.env); }

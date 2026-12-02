@@ -1,5 +1,6 @@
 // Mail and its delivery record commit together via the insert trigger. No mail
 // content crosses this event channel; the receiver uses the private reader RPC.
+import { ensureMailReadState } from './mail-read-state.ts';
 const initialized = new WeakMap<object, Promise<unknown>>();
 const enabled = (env: Bindings) => env.MAIL_EVENTS_ENABLED === true || env.MAIL_EVENTS_ENABLED === 'true';
 
@@ -58,6 +59,20 @@ export async function readMailEventReference(env: Bindings, id: string) {
         AND COALESCE(m.created_at,'') = e.received_at WHERE e.id = ?`).bind(id).first<{ id: number }>();
 }
 
+export async function markMailEventRead(env: Bindings, id: string) {
+    if (!/^[a-f0-9]{32}$/.test(id)) return { ok: false };
+    await ensureMailEvents(env);
+    await ensureMailReadState(env);
+    const result = await env.DB.prepare(`INSERT INTO dashboard_mail_reads(mail_id, recipient, message_id, received_at, read_at)
+        SELECT m.id, e.recipient, e.message_id, e.received_at, ? FROM dashboard_mail_outbox e
+        JOIN raw_mails m ON m.id = e.mail_id AND lower(COALESCE(m.address,'')) = e.recipient
+            AND COALESCE(m.message_id,'') = e.message_id AND COALESCE(m.created_at,'') = e.received_at
+        WHERE e.id = ?
+        ON CONFLICT(mail_id) DO UPDATE SET recipient = excluded.recipient, message_id = excluded.message_id,
+            received_at = excluded.received_at, read_at = excluded.read_at`).bind(new Date().toISOString(), id).run();
+    return { ok: Number(result.meta.changes) > 0 };
+}
+
 export async function mailEventStatus(env: Bindings) {
     if (!enabled(env)) return { enabled: false, pending: 0, lastDeliveredAt: null };
     await ensureMailEvents(env);
@@ -89,4 +104,6 @@ export async function dispatchMailEvents(env: Bindings, mailId?: number) {
         }
     }
     await env.DB.prepare('DELETE FROM dashboard_mail_outbox WHERE delivered_at > 0 AND delivered_at < ?').bind(Date.now() - 30 * 86_400_000).run();
+    await ensureMailReadState(env);
+    await env.DB.prepare('DELETE FROM dashboard_mail_reads WHERE NOT EXISTS(SELECT 1 FROM raw_mails WHERE raw_mails.id = dashboard_mail_reads.mail_id)').run();
 }
