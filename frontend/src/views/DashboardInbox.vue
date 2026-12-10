@@ -3,11 +3,11 @@ import { computed, ref, onMounted, onBeforeUnmount, watch } from 'vue'
 import { useMessage } from 'naive-ui'
 import { InboxOutlined, SearchOutlined, RefreshOutlined, FilterListOutlined, OpenInNewOutlined,
   ChevronLeftOutlined, ChevronRightOutlined, ArrowBackOutlined, CloseOutlined,
-  AttachFileOutlined, FileDownloadOutlined, SubjectOutlined, EmailOutlined } from '@vicons/material'
+  AttachFileOutlined, FileDownloadOutlined, SubjectOutlined, EmailOutlined, ContentCopyOutlined, VerticalSplitOutlined } from '@vicons/material'
 import { useGlobalState } from '../store'
 import { processItem } from '../utils/email-parser'
 import { createDashboardInboxClient } from '../utils/dashboard-inbox'
-import { inboxSender, inboxPreview, inboxDate, inboxDocument, releaseInboxMails } from '../utils/dashboard-inbox-view'
+import { inboxSender, inboxPreview, inboxDate, inboxDocument, inboxVerificationCode, releaseInboxMails } from '../utils/dashboard-inbox-view'
 
 const { isDark, useUTCDate } = useGlobalState()
 const message = useMessage()
@@ -15,8 +15,10 @@ const client = createDashboardInboxClient()
 const address = ref(''), appliedAddress = ref(''), keyword = ref(''), showFilter = ref(false)
 const mails = ref([]), total = ref(0), page = ref(1), busy = ref(false), error = ref('')
 const selectedId = ref(null), showText = ref(false), downloadUrl = ref('')
+const previewCollapsed = ref(false), copiedId = ref(null)
 const pageSize = 20
 let disposed = false
+let copiedTimer
 const filtered = computed(() => {
   const query = keyword.value.trim().toLocaleLowerCase()
   return query ? mails.value.filter(mail => [mail.source, mail.subject, mail.address, mail.text, mail.preview]
@@ -24,6 +26,8 @@ const filtered = computed(() => {
 })
 const selected = computed(() => filtered.value.find(mail => mail.id === selectedId.value) || null)
 const selectedIndex = computed(() => filtered.value.findIndex(mail => mail.id === selectedId.value))
+const previewVisible = computed(() => selected.value && !previewCollapsed.value)
+const hasCodes = computed(() => filtered.value.some(mail => mail.verificationCode))
 const range = computed(() => total.value ? `${(page.value - 1) * pageSize + 1}–${Math.min(page.value * pageSize, total.value)} / ${total.value}` : '0 封')
 const document = computed(() => selected.value ? inboxDocument(selected.value, isDark.value) : '')
 watch(selected, (mail, previous) => {
@@ -39,7 +43,7 @@ async function load(nextPage = page.value, nextAddress = appliedAddress.value) {
     const payload = await client.read({ address: nextAddress, limit: pageSize, offset: (nextPage - 1) * pageSize })
     const parsed = await Promise.all((payload.results || []).map(async row => {
       const mail = await processItem({ ...row })
-      return { ...mail, sender: inboxSender(mail.source), preview: inboxPreview(mail) }
+      return { ...mail, sender: inboxSender(mail.source), preview: inboxPreview(mail), verificationCode: inboxVerificationCode(mail) }
     }))
     if (disposed) { releaseInboxMails(parsed); return }
     const changedQuery = nextAddress !== appliedAddress.value || nextPage !== page.value
@@ -62,9 +66,27 @@ function moveMail(direction) {
   const mail = filtered.value[selectedIndex.value + direction]
   if (mail) selectedId.value = mail.id
 }
+function openMail(mail) {
+  selectedId.value = mail.id
+  previewCollapsed.value = false
+}
+async function copyCode(mail) {
+  if (!mail.verificationCode) return
+  try {
+    await navigator.clipboard.writeText(mail.verificationCode)
+    if (disposed) return
+    copiedId.value = mail.id
+    clearTimeout(copiedTimer)
+    copiedTimer = setTimeout(() => { copiedId.value = null }, 1800)
+    message.success('验证码已复制', { duration: 1800 })
+  } catch {
+    if (!disposed) message.error('复制失败，可在预览中选中验证码手动复制', { duration: 3000 })
+  }
+}
 onMounted(() => load())
 onBeforeUnmount(() => {
   disposed = true
+  clearTimeout(copiedTimer)
   client.destroy()
   releaseInboxMails(mails.value)
   if (downloadUrl.value) URL.revokeObjectURL(downloadUrl.value)
@@ -72,13 +94,16 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="dashboard-inbox" :class="{ dark: isDark, reading: selected }" aria-label="工作台只读邮件">
+  <section class="dashboard-inbox" :class="{ dark: isDark, reading: previewVisible, 'has-codes': hasCodes }" aria-label="工作台只读邮件">
     <header class="inbox-toolbar">
       <h1><n-icon :component="InboxOutlined" /><span>收件箱</span></h1>
       <n-input v-model:value="keyword" class="mail-search" size="small" placeholder="搜索本页邮件" clearable :input-props="{ 'aria-label': '搜索本页邮件' }">
         <template #prefix><n-icon :component="SearchOutlined" /></template>
       </n-input>
       <div class="toolbar-actions">
+        <n-button class="preview-toggle" :class="{ active: previewVisible }" quaternary size="small" :disabled="!selected" :aria-expanded="!!previewVisible"
+          :aria-label="previewVisible ? '收起预览' : '展开预览'" :title="selected ? (previewVisible ? '收起预览，保留当前邮件' : '展开当前邮件预览') : '选择邮件后可展开预览'"
+          @click="previewCollapsed = !previewCollapsed"><template #icon><n-icon :component="VerticalSplitOutlined" /></template><span class="preview-label">预览</span></n-button>
         <n-popover v-model:show="showFilter" trigger="click" placement="bottom-end">
           <template #trigger><n-button :class="{ active: appliedAddress }" quaternary circle size="small" aria-label="收件地址筛选" title="收件地址筛选"><template #icon><n-icon :component="FilterListOutlined" /></template></n-button></template>
           <form class="address-filter" @submit.prevent="load(1, address.trim())">
@@ -100,22 +125,24 @@ onBeforeUnmount(() => {
     </div>
     <div class="inbox-workspace">
       <section class="mail-list-pane" aria-label="收件列表" :aria-busy="busy">
-        <div class="mail-columns" aria-hidden="true"><span></span><span>发件人</span><span>主题</span><span class="recipient-column">收件地址</span><span class="date-column">时间</span></div>
+        <div class="mail-columns" aria-hidden="true"><span class="icon-column"></span><span class="recipient-column">收件人</span><span class="sender-column">发件人</span><span>主题</span><span class="code-column">验证码</span><span class="date-column">时间</span></div>
         <div v-if="mails.length" class="mail-list" role="list" aria-label="邮件列表">
           <div v-for="mail in filtered" :key="mail.id" role="listitem">
-            <button class="mail-row" :class="{ selected: selectedId === mail.id }" :aria-pressed="selectedId === mail.id" :aria-label="mail.subject || '无主题'" @click="selectedId = mail.id">
+            <div class="mail-row" :class="{ selected: selectedId === mail.id }">
+              <button class="mail-open" :aria-pressed="selectedId === mail.id" :aria-label="mail.subject || '无主题'" :title="`收件人：${mail.address}\n发件人：${mail.source}\n${mail.subject || '无主题'}`" @click="openMail(mail)"></button>
               <n-icon class="row-icon" :component="mail.attachments?.length ? AttachFileOutlined : EmailOutlined" />
-              <span class="mail-sender" :title="mail.source">{{ mail.sender }}</span>
-              <span class="mail-summary"><span class="mail-subject">{{ mail.subject || '无主题' }}</span><span class="mail-preview"> — {{ mail.preview }}</span></span>
               <span class="recipient-column" :title="mail.address">{{ mail.address }}</span>
-              <time :title="inboxDate(mail.created_at, useUTCDate, true)">{{ inboxDate(mail.created_at, useUTCDate) }}</time>
-            </button>
+              <span class="mail-sender sender-column" :title="mail.source">{{ mail.sender }}</span>
+              <span class="mail-summary"><span class="mail-subject">{{ mail.subject || '无主题' }}</span><span class="mail-preview"> — {{ mail.preview }}</span></span>
+              <span class="code-column code-cell"><button v-if="mail.verificationCode" class="code-copy" :aria-label="`复制验证码 ${mail.verificationCode}`" title="复制验证码" @click="copyCode(mail)"><n-icon :component="ContentCopyOutlined" /><span>{{ copiedId === mail.id ? '已复制' : mail.verificationCode }}</span></button><span v-else class="no-code">—</span></span>
+              <time class="date-column" :title="inboxDate(mail.created_at, useUTCDate, true)">{{ inboxDate(mail.created_at, useUTCDate) }}</time>
+            </div>
           </div>
           <div v-if="!filtered.length" class="mail-empty"><n-icon :component="SearchOutlined" /><span>本页没有匹配的邮件</span></div>
         </div>
         <div v-else class="mail-empty" role="status"><n-icon :component="InboxOutlined" /><span>{{ busy ? '正在读取邮件…' : error || (appliedAddress ? '该地址暂无邮件' : '暂无邮件') }}</span><n-button v-if="error && !busy" size="small" @click="load()">重新读取</n-button></div>
       </section>
-      <article v-if="selected" :key="selected.id" class="mail-reader" aria-label="邮件正文">
+      <article v-if="selected" v-show="previewVisible" :key="selected.id" class="mail-reader" aria-label="邮件正文">
         <div class="reader-tools">
           <n-button quaternary circle size="small" aria-label="返回邮件列表" title="返回邮件列表" @click="selectedId = null"><template #icon><n-icon :component="ArrowBackOutlined" /></template></n-button>
           <div class="reader-actions">
@@ -129,7 +156,8 @@ onBeforeUnmount(() => {
         <header class="reader-heading">
           <h2>{{ selected.subject || '无主题' }}</h2>
           <div class="reader-from"><strong :title="selected.source">{{ selected.source }}</strong><time>{{ inboxDate(selected.created_at, useUTCDate, true) }}</time></div>
-          <div class="reader-to">收件人：{{ selected.address }}</div>
+          <div class="reader-to"><span>收件人</span><strong>{{ selected.address }}</strong></div>
+          <div v-if="selected.verificationCode" class="reader-code"><span>验证码</span><code>{{ selected.verificationCode }}</code><button class="code-copy" :aria-label="`复制验证码 ${selected.verificationCode}`" @click="copyCode(selected)"><n-icon :component="ContentCopyOutlined" />{{ copiedId === selected.id ? '已复制' : '复制验证码' }}</button></div>
           <div v-if="selected.attachments?.length" class="reader-attachments"><a v-for="attachment in selected.attachments" :key="attachment.id" :href="attachment.url" :download="attachment.filename"><n-icon :component="AttachFileOutlined" /><span>{{ attachment.filename }}</span><small>{{ attachment.size }}</small></a></div>
         </header>
         <pre v-if="showText || selected.message === selected.text" class="reader-text">{{ selected.text || selected.preview }}</pre>
@@ -158,24 +186,37 @@ h1 .n-icon { font-size:22px; color:var(--accent); }
 .active-address button { display:flex; padding:2px; border:0; background:none; color:inherit; cursor:pointer; }
 .inbox-workspace { flex:1; min-height:0; display:flex; border:1px solid var(--line); border-radius:10px; overflow:hidden; }
 .mail-list-pane { display:flex; flex-direction:column; flex:1; min-width:0; min-height:0; background:var(--surface); }
-.mail-columns, .mail-row { display:grid; grid-template-columns:24px minmax(130px, 17%) minmax(180px, 1fr) minmax(120px, 17%) 108px; align-items:center; column-gap:16px; padding:0 18px; }
+.mail-columns, .mail-row { display:grid; grid-template-columns:24px minmax(160px, 20%) minmax(130px, 16%) minmax(160px, 1fr) 108px; align-items:center; column-gap:16px; padding:0 18px; }
+.has-codes .mail-columns, .has-codes .mail-row { grid-template-columns:24px minmax(160px, 20%) minmax(130px, 16%) minmax(160px, 1fr) 112px 108px; }
+.code-column { display:none; }
+.has-codes .code-column { display:block; }
 .mail-columns { height:35px; flex:none; color:var(--muted); background:var(--soft); font-size:12px; border-bottom:1px solid var(--line); }
 .date-column { text-align:right; }
 .mail-list { flex:1; min-height:0; overflow:auto; scrollbar-width:thin; }
-.mail-row { width:100%; height:44px; border:0; border-bottom:1px solid var(--line); background:transparent; color:inherit; text-align:left; font:inherit; cursor:pointer; }
+.mail-row { position:relative; box-sizing:border-box; width:100%; height:44px; border-bottom:1px solid var(--line); color:inherit; text-align:left; font:inherit; }
+.mail-open { position:absolute; inset:0; width:100%; height:100%; border:0; background:transparent; cursor:pointer; }
+.mail-row > span, .mail-row > .n-icon, .mail-row > time { position:relative; pointer-events:none; }
 .mail-row:hover { background:var(--soft); }
-.mail-row:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
+.mail-open:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
 .mail-row.selected { background:color-mix(in srgb, var(--accent) 9%, var(--surface)); box-shadow:inset 3px 0 var(--accent); }
 .mail-row > span, .mail-summary { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; min-width:0; }
 .row-icon { color:var(--muted); font-size:17px; }
 .mail-sender, .mail-subject { font-weight:500; }
-.mail-preview, .recipient-column, .mail-row time { color:var(--muted); font-size:12px; }
+.mail-preview, .mail-row time { color:var(--muted); font-size:12px; }
+.mail-row .recipient-column { color:var(--accent); font-weight:500; font-size:12px; }
+.code-copy { position:relative; z-index:1; pointer-events:auto; display:inline-flex; align-items:center; justify-content:center; gap:6px; max-width:100%; box-sizing:border-box; border:1px solid color-mix(in srgb,var(--accent) 25%,var(--line)); border-radius:5px; padding:4px 7px; background:color-mix(in srgb,var(--accent) 8%,var(--surface)); color:var(--accent); font:600 12px/1.4 ui-monospace,monospace; cursor:pointer; white-space:nowrap; }
+.code-copy:hover { background:color-mix(in srgb,var(--accent) 16%,var(--surface)); }
+.code-copy:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+.code-copy .n-icon { flex:none; font-size:14px; }
+.code-copy span { min-width:0; overflow:hidden; text-overflow:ellipsis; }
+.no-code { color:var(--muted); opacity:.55; }
 .mail-row time { text-align:right; white-space:nowrap; font-variant-numeric:tabular-nums; }
 .mail-empty { display:flex; flex:1; min-height:150px; align-items:center; justify-content:center; flex-direction:column; gap:12px; color:var(--muted); padding:20px; overflow-wrap:anywhere; }
 .mail-empty > .n-icon { font-size:32px; opacity:.65; }
-.reading .mail-list-pane { flex:0 0 44%; }
-.reading .mail-columns, .reading .mail-row { grid-template-columns:18px minmax(90px, .8fr) minmax(100px, 1.2fr) 91px; column-gap:10px; padding:0 12px; }
-.reading .recipient-column, .reading .mail-preview { display:none; }
+.reading .mail-list-pane { flex:0 0 50%; }
+.reading .mail-columns, .reading .mail-row { grid-template-columns:18px minmax(140px, 1fr) minmax(100px, 1fr) 91px; column-gap:10px; padding:0 12px; }
+.reading.has-codes .mail-columns, .reading.has-codes .mail-row { grid-template-columns:18px minmax(120px, .9fr) minmax(110px, 1fr) 104px 91px; }
+.reading .sender-column, .reading .mail-preview { display:none; }
 .mail-reader { display:flex; flex:1; flex-direction:column; min-height:0; min-width:0; border-left:1px solid var(--line); background:var(--surface); }
 .reader-tools { display:flex; align-items:center; justify-content:space-between; flex:none; min-height:35px; padding:0 10px; border-bottom:1px solid var(--line); background:var(--soft); }
 .reader-actions { display:flex; align-items:center; gap:2px; }
@@ -184,19 +225,24 @@ h2 { margin:0 0 14px; font-size:19px; font-weight:600; line-height:1.45; overflo
 .reader-from { display:flex; align-items:baseline; gap:10px; justify-content:space-between; }
 .reader-from strong { font-size:13px; font-weight:500; overflow-wrap:anywhere; min-width:0; }
 .reader-from time { font-size:11px; white-space:nowrap; color:var(--muted); }
-.reader-to { color:var(--muted); font-size:12px; margin-top:4px; overflow-wrap:anywhere; }
+.reader-to { display:flex; align-items:baseline; flex-wrap:wrap; gap:8px; color:var(--muted); font-size:12px; margin-top:6px; overflow-wrap:anywhere; }
+.reader-to strong { font-weight:500; color:var(--accent); }
+.reader-code { display:flex; flex-wrap:wrap; align-items:center; gap:12px; margin-top:12px; color:var(--muted); font-size:12px; }
+.reader-code code { color:var(--accent); font:600 22px/1.4 ui-monospace,monospace; letter-spacing:2px; user-select:all; overflow-wrap:anywhere; }
+.reader-code .code-copy { font-family:inherit; padding:5px 9px; }
 .reader-attachments { display:flex; flex-wrap:wrap; gap:6px; margin-top:12px; }
 .reader-attachments a { display:inline-flex; max-width:100%; align-items:center; gap:5px; padding:4px 8px; border:1px solid var(--line); border-radius:5px; color:var(--accent); text-decoration:none; }
 .reader-attachments span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .reader-attachments small { flex:none; color:var(--muted); }
 .reader-text { flex:1; min-height:0; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; margin:0; padding:22px; font-family:inherit; font-size:14px; line-height:1.8; }
 .reader-html { flex:1; min-height:0; width:100%; border:0; background:var(--surface); }
-@media(max-width:1100px) {
+@media(max-width:1250px) {
   .inbox-toolbar { gap:12px; }
   .reading .mail-list-pane { display:none; }
   .mail-reader { border-left:0; }
-  .mail-columns, .mail-row { grid-template-columns:20px minmax(100px, 20%) minmax(100px, 1fr) 93px; column-gap:12px; padding:0 12px; }
-  .recipient-column { display:none; }
+  .mail-columns, .mail-row, .reading .mail-columns, .reading .mail-row { grid-template-columns:20px minmax(145px, 24%) minmax(100px, 1fr) 93px; column-gap:12px; padding:0 12px; }
+  .has-codes .mail-columns, .has-codes .mail-row, .reading.has-codes .mail-columns, .reading.has-codes .mail-row { grid-template-columns:20px minmax(145px, 24%) minmax(100px, 1fr) 104px 93px; }
+  .sender-column { display:none; }
 }
 @media(max-width:700px) {
   .dashboard-inbox { padding:4px 6px 6px; }
@@ -207,11 +253,13 @@ h2 { margin:0 0 14px; font-size:19px; font-weight:600; line-height:1.45; overflo
   .admin-link { padding-left:6px; }
   .admin-link span { display:none; }
   .page-range { margin:0 3px; font-size:11px; }
-  .mail-columns, .mail-row { grid-template-columns:minmax(75px, 26%) minmax(70px, 1fr) 84px; gap:10px; padding:0 10px; }
-  .mail-columns > span:first-child, .row-icon { display:none; }
+  .mail-columns, .mail-row, .reading .mail-columns, .reading .mail-row { grid-template-columns:minmax(105px, 32%) minmax(60px, 1fr) 84px; gap:10px; padding:0 10px; }
+  .has-codes .mail-columns, .has-codes .mail-row, .reading.has-codes .mail-columns, .reading.has-codes .mail-row { grid-template-columns:minmax(105px, 32%) minmax(60px, 1fr) 94px; }
+  .has-codes .date-column, .icon-column, .row-icon { display:none; }
   .mail-preview { display:none; }
   .reader-heading { padding:14px; }
   .reader-from { align-items:flex-start; flex-direction:column; gap:3px; }
   .reader-text { padding:14px; }
+  .preview-toggle .preview-label { display:none; }
 }
 </style>
