@@ -3,6 +3,7 @@ import { cors } from 'hono/cors';
 import { jwt } from 'hono/jwt'
 import { Jwt } from 'hono/utils/jwt'
 import { WorkerEntrypoint } from 'cloudflare:workers'
+import { getDashboardInbox } from './dashboard-inbox';
 
 import { api as commonApi } from './commom_api';
 import { api as openAuthApi } from './open_api/auth';
@@ -284,6 +285,7 @@ app.get('/health_check', health_check)
 app.all('/*', async c => c.text("Not Found", 404))
 
 export class DashboardMailEntrypoint extends WorkerEntrypoint<Bindings> {
+    async getInboxPage(input: { address?: string; limit?: number; offset?: number }) { return getDashboardInbox(this.env, input); }
 	async markEventRead(id: string) { return markMailEventRead(this.env, id); }
 	async getPendingEvents(limit = 20) { return listPendingMailEvents(this.env, limit); }
 	async acknowledgeEvent(id: string) { return acknowledgeMailEvent(this.env, id); }

@@ -15,6 +15,7 @@ const message = useMessage()
 const isMobile = useIsMobile()
 
 const props = defineProps({
+  allowAutoRefresh: { type: Boolean, default: true },
   enableUserDeleteEmail: {
     type: Boolean,
     default: false,
@@ -196,7 +197,7 @@ const { t } = useI18n({
 const setupAutoRefresh = async (autoRefresh) => {
   // auto refresh every configAutoRefreshInterval seconds
   autoRefreshInterval.value = configAutoRefreshInterval.value;
-  if (autoRefresh) {
+  if (autoRefresh && props.allowAutoRefresh) {
     clearInterval(timer.value);
     timer.value = setInterval(async () => {
       if (loading.value) return;
@@ -380,7 +381,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div>
+  <div class="mailbox-root">
     <div v-if="!isMobile" class="left">
       <div style="margin-bottom: 10px;">
         <n-space v-if="multiActionMode" align="center">
@@ -412,7 +413,7 @@ onBeforeUnmount(() => {
           </n-button>
           <n-pagination v-model:page="page" v-model:page-size="pageSize" :item-count="count" :page-sizes="[20, 50, 100]"
             show-size-picker />
-          <n-switch v-model:value="autoRefresh" :round="false">
+          <n-switch v-if="allowAutoRefresh" v-model:value="autoRefresh" :round="false">
             <template #checked>
               {{ t('refreshAfter', { msg: autoRefreshInterval }) }}
             </template>
@@ -503,7 +504,7 @@ onBeforeUnmount(() => {
     <div class="left" v-else>
       <n-space justify="space-around" align="center" :wrap="false" style="display: flex; align-items: center;">
         <n-pagination v-model:page="page" v-model:page-size="pageSize" :item-count="count" simple size="small" />
-        <n-switch v-model:value="autoRefresh" size="small" :round="false">
+        <n-switch v-if="allowAutoRefresh" v-model:value="autoRefresh" size="small" :round="false">
           <template #checked>
             {{ t('refreshAfter', { msg: autoRefreshInterval }) }}
           </template>

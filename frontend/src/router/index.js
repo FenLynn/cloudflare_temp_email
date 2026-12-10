@@ -10,6 +10,7 @@ const { jwt } = useGlobalState()
 const router = createRouter({
     history: createWebHistory(),
     routes: [
+        { path: '/dashboard', component: () => import('../views/DashboardInbox.vue') },
         {
             path: '/',
             alias: "/:lang/",
