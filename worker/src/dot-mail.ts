@@ -1,211 +1,190 @@
 import PostalMime from 'postal-mime';
-import { prepareDotFiles, dotFile, type DotFile, type DeliveryFile } from './dot-files.ts';
+import { prepareDotFiles, type DotFile, type DeliveryFile } from './dot-files.ts';
+import { catalog, change, indexKey, loadText, plainText, safeKey, saveFile, saveText, taskKey, uuid,
+    type Letter, type Pair } from './dot-catalog.ts';
 
-type Pair = { sender: string; peer: string };
-
-type Letter = { seq: number; thread: string; title: string; state: string; body: string; mid: string; created: number };
-type Delivery = (mail: Pair & { text: string; subject: string; headers: Record<string,string>; attachments?: DeliveryFile[] }) => Promise<void>;
-type Query = { original?: number; thread?: string; before?: number; version?: string };
-type Command = { id: string; thread: string; text: string; channel: string; files?: DotFile[] };
-const key = /^[a-f0-9]{32}$/;
+type Delivery = (mail: Pair & { text:string; subject:string; headers:Record<string,string>; attachments?:DeliveryFile[] })=>Promise<void>;
+type Query = { original?:number; thread?:string; before?:number; version?:string };
+type Command = { id:string; thread:string; text:string; channel:string; files?:DotFile[] };
 const messageId = /^<[^<>\s\x00-\x1f\x7f]{1,250}>$/;
-const initialized = new WeakMap<object, Promise<unknown>>();
+const channel = (pair:Pair)=>pair.sender+'>'+pair.peer;
+const unavailable = {error:'没有找到唯一的 Dot 发信记录，请核对 Tempmail 已发送中的 dot 邮箱和 Dot 地址。'};
 
-async function ensure(db: D1Database) {
-    if (!initialized.has(db)) {
-        initialized.set(db, db.batch([
-            db.prepare(`CREATE TABLE IF NOT EXISTS dashboard_dot_link (
-                id INTEGER PRIMARY KEY CHECK(id=1), sender TEXT NOT NULL, peer TEXT NOT NULL)`),
-            db.prepare(`CREATE TABLE IF NOT EXISTS dashboard_dot_messages (
-                seq INTEGER PRIMARY KEY, nonce TEXT UNIQUE NOT NULL, thread TEXT NOT NULL,
-                title TEXT NOT NULL, state TEXT NOT NULL, body TEXT NOT NULL, mid TEXT NOT NULL, created INTEGER NOT NULL,
-                read_at INTEGER, original TEXT)`),
-            db.prepare('CREATE INDEX IF NOT EXISTS dot_thread ON dashboard_dot_messages(thread,seq)'),
-            db.prepare('CREATE INDEX IF NOT EXISTS dot_time ON dashboard_dot_messages(created)'),
-            db.prepare('CREATE INDEX IF NOT EXISTS dot_mid ON dashboard_dot_messages(mid)'),
-            db.prepare('CREATE TABLE IF NOT EXISTS dashboard_dot_assets (nonce TEXT PRIMARY KEY, object_key TEXT NOT NULL, bytes INTEGER NOT NULL, files TEXT)'),
-        ]).catch(error => { initialized.delete(db); throw error; }));
-    }
-    await initialized.get(db);
-}
-
-// Discover only an owner-initiated conversation, never an address from incoming mail.
-// Pin the displayed pair at first send. Subsequent sendbox entries cannot redirect it.
-async function discover(db: D1Database, domains: string[]): Promise<Pair | null> {
-    const pairs = new Map<string, Pair>();
-    for (const domain of domains.slice(0, 12)) {
-        const sender = 'dot@' + domain.toLowerCase();
+// Discovery reads the existing mailbox only until the first owner-confirmed pair is pinned.
+async function discover(db:D1Database,domains:string[]):Promise<Pair|null> {
+    const pairs=new Map<string,Pair>();
+    for (const domain of domains.slice(0,12)) {
+        const sender='dot@'+domain.toLowerCase();
         if (!/^dot@[a-z0-9.-]+$/.test(sender)) continue;
-        const rows = await db.prepare(`SELECT CASE WHEN json_valid(raw) THEN json_extract(raw,'$.to_mail') END AS recipient
-            FROM sendbox WHERE address=? ORDER BY id DESC LIMIT 100`).bind(sender).all<{recipient: string}>();
+        const rows=await db.prepare("SELECT CASE WHEN json_valid(raw) THEN json_extract(raw,'$.to_mail') END AS recipient FROM sendbox WHERE address=? ORDER BY id DESC LIMIT 100")
+            .bind(sender).all<{recipient:string}>();
         for (const row of rows.results) {
-            const peer = String(row.recipient || '').trim().toLowerCase();
+            const peer=String(row.recipient||'').trim().toLowerCase();
             if (/^[a-z0-9][a-z0-9.-]{0,29}@(?:[a-z0-9-]{1,63}\.)?dotmail\.com$/.test(peer))
-                pairs.set(sender + '>' + peer, { sender, peer });
+                pairs.set(sender+'>'+peer,{sender,peer});
         }
     }
-    return pairs.size === 1 ? [...pairs.values()][0] : null;
+    return pairs.size===1 ? [...pairs.values()][0] : null;
 }
 
-const channel = (pair: Pair) => pair.sender + '>' + pair.peer;
-const unavailable = { error: '没有找到唯一的 Dot 发信记录，请核对 Tempmail 已发送中的 dot 邮箱和 Dot 地址。' };
-const linkFor = (db: D1Database) => db.prepare('SELECT * FROM dashboard_dot_link WHERE id=1').first<Pair>();
-
-export async function downloadDot(db:D1Database, bucket:R2Bucket | undefined, seq:number, index?:number) {
-    await ensure(db);
-    return dotFile(db,bucket,seq,index);
+export async function downloadDot(db:D1Database,bucket:R2Bucket|undefined,seq:number,index?:number) {
+    if (!bucket || !Number.isSafeInteger(seq) || seq<1) return null;
+    const {data}=await catalog(db,bucket);
+    const m=data.messages.find(x=>x.seq===seq);
+    if (!m?.archive || !m.expiresAt || m.expiresAt<=Date.now()) return null;
+    const key=safeKey(m,m.archive);
+    if (m.state==='received') return index===undefined ? (await bucket.get(key))?.body??null : null;
+    if (index===undefined || !Number.isInteger(index) || index<0 || !m.files?.[index]) return null;
+    const offset=m.files.slice(0,index).reduce((n,file)=>n+file.size,0);
+    return (await bucket.get(key,{range:{offset,length:m.files[index].size}}))?.body??null;
 }
 
-// Only non-Dot mail may fall through to ordinary delivery. Keep the original MIME
-// bytes intact and leave expensive attachment decoding to an explicit client read.
-export async function acceptDotReply(db: D1Database, recipient: string, raw: string | ArrayBuffer, bucket?: R2Bucket) {
+export async function acceptDotReply(db:D1Database,recipient:string,raw:string|ArrayBuffer,bucket?:R2Bucket) {
     if (!/^dot@/i.test(recipient)) return false;
-    await ensure(db);
-    const link = await linkFor(db);
-    if (!link || link.sender !== recipient.toLowerCase()) return false;
-    const bytes = typeof raw === 'string' ? new TextEncoder().encode(raw) : new Uint8Array(raw);
-    const large = bytes.length > 128 * 1024;
-    const sample = large ? bytes.slice(0, 96 * 1024) : bytes;
-    const mail = await PostalMime.parse(sample).catch(() => {
-        const headers = new TextDecoder().decode(sample).split(/\r?\n\r?\n/,1)[0];
-        return PostalMime.parse(headers + '\r\n\r\n');
-    });
-    if (mail.from?.address?.toLowerCase() !== link.peer) return false;
-    const mid = messageId.test(mail.messageId || '') ? mail.messageId! : '';
-    const refs = [mail.inReplyTo, ...(mail.references || '').split(/\s+/).reverse()]
-        .filter((value): value is string => !!value && messageId.test(value)).slice(0, 12);
-    let parent: Pick<Letter,'thread'|'title'> | null = null;
-    if (refs.length) {
-        const rows = await db.prepare(`SELECT thread,title,mid FROM dashboard_dot_messages WHERE mid IN (${refs.map(() => '?').join(',')})`)
-            .bind(...refs).all<Letter>();
-        parent = refs.map(ref => rows.results.find(item => item.mid === ref)).find(Boolean) || null;
-    }
-    const subject = (mail.subject || '').replace(/\s+/g, ' ').trim();
-    const tag = subject.match(/\[Dot-([a-f0-9]{16})\]/i)?.[1]?.toLowerCase();
+    if (!bucket) throw Error('Dot archive storage unavailable');
+    const snap=await catalog(db,bucket);
+    const pair=snap.data.pair;
+    if (!pair || pair.sender!==recipient.toLowerCase()) return false;
+    // Decode the complete MIME once. The report must survive deletion of the original.
+    const mail=await PostalMime.parse(raw);
+    if (mail.from?.address?.toLowerCase()!==pair.peer) return false;
+    const mid=messageId.test(mail.messageId||'') ? mail.messageId! : '';
+    const nonce='mail:'+(mid||uuid());
+    if (snap.data.messages.some(m=>m.nonce===nonce)) return true;
+    const refs=[mail.inReplyTo,...(mail.references||'').split(/\s+/).reverse()]
+        .filter((value):value is string=>!!value && messageId.test(value)).slice(0,12);
+    const subject=(mail.subject||'').replace(/\s+/g,' ').trim();
+    const tag=subject.match(/\[Dot-([a-f0-9]{16})\]/i)?.[1]?.toLowerCase();
+    let parent=refs.map(ref=>snap.data.messages.find(m=>m.mid===ref)).find(Boolean);
     if (!parent && tag) {
-        const hits = await db.prepare('SELECT DISTINCT thread,title FROM dashboard_dot_messages WHERE thread GLOB ? LIMIT 2')
-            .bind(tag + '*').all<Letter>();
-        if (hits.results.length === 1) parent = hits.results[0];
+        const hits=snap.data.messages.filter(m=>m.thread.startsWith(tag));
+        if (new Set(hits.map(m=>m.thread)).size===1) parent=hits[0];
     }
-    // Independent updates get their own thread. Do not guess based on send order.
-    const thread = parent?.thread || crypto.randomUUID().replaceAll('-', '');
-    const title = parent?.title || subject.slice(0, 60) || 'Dot 来信';
-    const plain = mail.text?.trim() || (mail.html || '').replace(/<(style|script)\b[^>]*>[\s\S]*?<\/\1>/gi,'')
-        .replace(/<br\s*\/?>|<\/(p|li|div)>/gi,'\n').replace(/<[^>]+>/g,'').replace(/&nbsp;/g,' ')
-        .replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&amp;/g,'&').trim();
-    const body = (plain.slice(0, 64000) || (large || mail.attachments?.length ? '' : '请下载原邮件查看')) +
-        (plain.length > 64000 ? '\n（长邮件已截取）' : '');
-    const now = Date.now();
-    const nonce = 'mail:' + (mid || crypto.randomUUID());
-    const insert = db.prepare(`INSERT INTO dashboard_dot_messages(nonce,thread,title,state,body,mid,created,read_at,original)
-        VALUES (?,?,?,'received',?,?,?,?,?) ON CONFLICT(nonce) DO NOTHING`);
-    if ((!large && !mail.attachments?.length) || (!bucket && bytes.length < 1400000)) {
-        const summary = large || mail.attachments?.length ? body + '\n（附件见原邮件）' : body;
-        await insert.bind(nonce,thread,title,summary,mid,now,now,new TextDecoder().decode(bytes)).run();
-        return true;
+    const m:Letter={seq:0,nonce,thread:parent?.thread||uuid(),title:parent?.title||subject.slice(0,60)||'Dot 来信',
+        state:'received',mid,created:Date.now()};
+    const text=plainText(mail);
+    await saveText(bucket,m,text || (mail.attachments.length ? '' : '邮件没有可显示的正文'));
+    if (mail.attachments.length) {
+        const bytes=typeof raw==='string'?new TextEncoder().encode(raw):new Uint8Array(raw);
+        await saveFile(bucket,m,bytes,mail.attachments.length);
     }
-    if (await db.prepare('SELECT seq FROM dashboard_dot_messages WHERE nonce=?').bind(nonce).first()) return true;
-    if (!bucket) throw new Error('Dot archive storage unavailable');
-    const objectKey = 'dot/v1/' + crypto.randomUUID();
-    if (!await bucket.put(objectKey,bytes)) throw new Error('Dot archive storage failed');
-    const [saved] = await db.batch([
-        insert.bind(nonce,thread,title,body,mid,now,now,null),
-        db.prepare('INSERT INTO dashboard_dot_assets(nonce,object_key,bytes) SELECT ?,?,? WHERE changes()=1')
-            .bind(nonce,objectKey,bytes.length)
-    ]);
-    if (saved.meta.changes === 0) await bucket.delete(objectKey);
+    const added=await change(bucket,snap,data=>{
+        if (data.messages.some(x=>x.nonce===nonce)) return {result:false};
+        if (parent && !data.messages.some(x=>x.thread===parent.thread)) return {result:false};
+        m.seq=data.next++;
+        data.messages.push(m);
+        return {result:true,write:true};
+    });
+    if (!added) {
+        const keys=[m.archive,m.textKey].filter((k):k is string=>!!k);
+        if (keys.length) await bucket.delete(keys);
+    }
     return true;
 }
 
-export async function readDot(db: D1Database, domains: string[], input: Query, bucket?: R2Bucket) {
-    if (input.thread && !key.test(input.thread)) return {error:'任务编号无效'};
-    await ensure(db);
-    const link = await linkFor(db);
-    const pair = link || await discover(db, domains);
+export async function readDot(db:D1Database,domains:string[],input:Query,bucket?:R2Bucket) {
+    if (!bucket) return {error:'Dot 存储暂不可用'};
+    if (input.thread && !taskKey.test(input.thread)) return {error:'任务编号无效'};
+    if (input.version && !input.before && !input.original && (await bucket.head(indexKey))?.etag===input.version)
+        return {unchanged:true};
+    const {data,etag}=await catalog(db,bucket);
+    const pair=data.pair||await discover(db,domains);
     if (!pair) return unavailable;
     if (input.original) {
-        const row = await db.prepare("SELECT original FROM dashboard_dot_messages WHERE seq=? AND state='received'")
-            .bind(input.original).first<{original:string}>();
-        if (row?.original) return row;
-        return {error:row ? '请更新工作台后下载原邮件' : '原邮件不存在'};
+        const stream=await downloadDot(db,bucket,input.original);
+        return stream ? {original:await new Response(stream).text()} : {error:'原邮件不可用或已过期'};
     }
-    const head = await db.prepare('SELECT seq,state FROM dashboard_dot_messages ORDER BY seq DESC LIMIT 1').first<Letter>();
-    const version = head ? head.seq + '-' + head.state : 'empty';
-    if (link && input.version === version && !input.before) return { unchanged:true };
-    const {results:threads} = await db.prepare(`SELECT thread,title,state,created,seq FROM dashboard_dot_messages
-        WHERE seq IN (SELECT max(seq) FROM dashboard_dot_messages GROUP BY thread ORDER BY max(seq) DESC LIMIT 150)
-        ORDER BY seq DESC`).all<Letter>();
-    const active = input.thread ?? threads[0]?.thread ?? '';
-    const messages = active ? (await db.prepare(`SELECT seq,thread,state,body,created,CASE WHEN state!='received' THEN m.nonce END AS requestId,
-        a.bytes AS archiveBytes, a.files FROM dashboard_dot_messages m LEFT JOIN dashboard_dot_assets a ON a.nonce=m.nonce
-        WHERE thread=? AND seq<? ORDER BY seq DESC LIMIT 41`).bind(active, input.before || Number.MAX_SAFE_INTEGER).all<Letter & {files:string|null}>()).results : [];
-    return { channel:channel(pair), active, threads, attachmentsEnabled:!!bucket, fileAccess:true,
-        messages:messages.slice(0,40).reverse().map(m=>({...m,files:m.files ? JSON.parse(m.files) : undefined})), older:messages.length>40, version };
+    const latest=new Map<string,Letter>();
+    for (const m of data.messages) latest.set(m.thread,m);
+    const threads=Array.from(latest.values()).sort((a,b)=>b.seq-a.seq).map(({thread,title,state,created,seq,resultStatus})=>
+        ({thread,title,state,created,seq,resultStatus}));
+    const active=input.thread===undefined ? threads[0]?.thread||'' : latest.has(input.thread) ? input.thread : '';
+    const all=data.messages.filter(m=>m.thread===active && (!input.before || m.seq<input.before));
+    // Keep large reports intact; use the existing "earlier" cursor for the next batch.
+    let cost=0, start=all.length;
+    while (start>0 && all.length-start<40) {
+        cost+=all[start-1].textSize||0;
+        if (start<all.length && cost>12*1024*1024) break;
+        start--;
+    }
+    const recent=all.slice(start);
+    const messages=[];
+    for (const m of recent) {
+        const incoming=m.state==='received';
+        const live=m.archive && m.expiresAt && m.expiresAt>Date.now();
+        messages.push({seq:m.seq,thread:m.thread,state:m.state,created:m.created,body:await loadText(bucket,m),
+            requestId:incoming?undefined:m.nonce,resultStatus:m.resultStatus,hasOriginal:!!(incoming&&live),
+            archiveBytes:live?m.bytes:undefined,files:live?m.files:undefined,expiresAt:m.expiresAt,
+            fileState:live?'available':m.archive?'expired':m.cleared});
+    }
+    return {channel:channel(pair),active,threads,messages,older:all.length>recent.length,version:etag,
+        fileAccess:true,attachmentsEnabled:true,storageEnabled:true,retentionDays:5};
 }
 
-export async function sendDot(db: D1Database, domains: string[], input: Command, deliver: Delivery, bucket?: R2Bucket) {
-    if (!key.test(input.id) || (input.thread && !key.test(input.thread)) || typeof input.text !== 'string' || (!input.text.trim() && !input.files?.length) ||
-        input.text.length > 12000 || input.text.includes('\0')) return { error:'请检查任务内容' };
-    let upload: ReturnType<typeof prepareDotFiles> | undefined;
-    if (input.files !== undefined) {
-        if (!bucket) return {error:'附件存储暂不可用，未发送'};
-        try { upload = prepareDotFiles(input.files); }
+export async function sendDot(db:D1Database,domains:string[],input:Command,deliver:Delivery,bucket?:R2Bucket) {
+    if (!bucket) return {error:'存储暂不可用，未发送'};
+    if (!taskKey.test(input.id) || (input.thread && !taskKey.test(input.thread)) || typeof input.text!=='string' ||
+        (!input.text.trim()&&!input.files?.length) || input.text.length>12000 || input.text.includes('\0'))
+        return {error:'请检查任务内容'};
+    let upload:ReturnType<typeof prepareDotFiles>|undefined;
+    if (input.files!==undefined) {
+        try { upload=prepareDotFiles(input.files); }
         catch (e) { return {error:(e as Error).message}; }
     }
-    await ensure(db);
-    let link = await linkFor(db);
-    if (!link) {
-        const pair = await discover(db, domains);
-        if (!pair || channel(pair) !== input.channel) return unavailable;
-        await db.prepare('INSERT OR IGNORE INTO dashboard_dot_link(id,sender,peer) VALUES (1,?,?)')
-            .bind(pair.sender,pair.peer).run();
-        link = await linkFor(db);
+    const snap=await catalog(db,bucket);
+    const pair=snap.data.pair||await discover(db,domains);
+    if (!pair || channel(pair)!==input.channel || !domains.includes(pair.sender.split('@')[1])) return unavailable;
+    const parent=input.thread ? snap.data.messages.findLast(m=>m.thread===input.thread) : undefined;
+    if (input.thread&&!parent) return {error:'任务不存在，请刷新'};
+    const thread=parent?.thread||input.id;
+    const title=parent?.title||Array.from(input.text.trim().replace(/\s+/g,' ')||upload?.files[0].name||'附件').slice(0,40).join('');
+    const subject=(parent?'Re: ':'')+'[Dot-'+thread.slice(0,16)+'] '+title.replace(/[\x00-\x1f\x7f]/g,' ');
+    const mid='<dot-'+input.id+'@'+pair.sender.split('@')[1]+'>';
+    const headers:Record<string,string>={'Message-ID':mid};
+    if (parent?.mid&&messageId.test(parent.mid)) {
+        headers['In-Reply-To']=parent.mid;
+        headers.References=parent.mid;
     }
-    if (!link || channel(link) !== input.channel || !domains.includes(link.sender.split('@')[1])) return unavailable;
-    const parent = input.thread ? await db.prepare('SELECT thread,mid,title FROM dashboard_dot_messages WHERE thread=? ORDER BY seq DESC LIMIT 1')
-        .bind(input.thread).first<Letter>() : null;
-    if (input.thread && !parent) return { error:'任务不存在，请刷新' };
-    const thread = parent?.thread || input.id;
-    const title = parent?.title || Array.from(input.text.trim().replace(/\s+/g,' ') || upload?.files[0].name || '附件').slice(0,40).join('');
-    const subject = (parent ? 'Re: ' : '') + '[Dot-' + thread.slice(0,16) + '] ' + title.replace(/[\x00-\x1f\x7f]/g,' ');
-    const mid = '<dot-' + input.id + '@' + link.sender.split('@')[1] + '>';
-    const headers: Record<string,string> = { 'Message-ID':mid };
-    if (parent?.mid && messageId.test(parent.mid)) {
-        headers['In-Reply-To'] = parent.mid;
-        headers.References = parent.mid;
-    }
-    // Claim before calling the transport. Neither concurrent clicks nor retries can send twice.
-    const now = Date.now();
-    const claim = await db.prepare(`INSERT OR IGNORE INTO dashboard_dot_messages(nonce,thread,title,state,body,mid,created)
-        SELECT ?,?,?,'pending',?,?,? WHERE NOT EXISTS
-        (SELECT 1 FROM dashboard_dot_messages WHERE created>? AND state<>'received' LIMIT 1 OFFSET 9)`)
-        .bind(input.id,thread,title,input.text,mid,now,now-60000).run();
-    if (!claim.meta.changes) {
-        const previous = await db.prepare('SELECT thread,body,state FROM dashboard_dot_messages WHERE nonce=?').bind(input.id).first<Letter>();
-        if (!previous) return {error:'发送较频繁，请稍后再试'};
-        if (previous.thread !== thread || previous.body !== input.text) return {error:'消息编号已使用，请刷新'};
-        return {thread, state:previous.state};
-    }
-    if (upload && bucket) {
-        const objectKey = 'dot/v1/' + crypto.randomUUID();
-        try {
-            if (!await bucket.put(objectKey,upload.bytes)) throw new Error('Storage unavailable');
-            await db.prepare('INSERT INTO dashboard_dot_assets(nonce,object_key,bytes,files) VALUES (?,?,?,?)')
-                .bind(input.id,objectKey,upload.bytes.length,JSON.stringify(upload.files)).run();
-        } catch {
-            await bucket.delete(objectKey).catch(()=>{});
-            await db.batch([
-                db.prepare('DELETE FROM dashboard_dot_assets WHERE nonce=?').bind(input.id),
-                db.prepare("DELETE FROM dashboard_dot_messages WHERE nonce=? AND state='pending'").bind(input.id)
-            ]);
-            return {error:'附件保存失败，未发送，请重试'};
-        }
-    }
-    let state = 'unknown';
+    const m:Letter={seq:0,nonce:input.id,thread,title,state:'pending',mid,created:Date.now()};
+    const previous=snap.data.messages.find(x=>x.nonce===m.nonce);
+    if (previous) return previous.thread===thread && await loadText(bucket,previous)===input.text
+        ? {thread,state:previous.state} : {error:'消息编号已使用，请刷新'};
+    if (snap.data.messages.filter(x=>x.created>m.created-60000 && x.state!=='received').length>=10)
+        return {error:'发送较频繁，请稍后再试'};
     try {
-        await deliver({ sender:link.sender,peer:link.peer,subject,headers,text:input.text || '请查看附件。',attachments: upload?.delivery });
-        state = 'sent';
-    } catch { /* A lost acknowledgement does not mean that delivery failed. */ }
-    await db.prepare('UPDATE dashboard_dot_messages SET state=? WHERE nonce=?').bind(state,input.id).run();
+        await saveText(bucket,m,input.text);
+        if (upload) {
+            m.files=upload.files;
+            await saveFile(bucket,m,upload.bytes,upload.files.length);
+        }
+    } catch {
+        const keys=[m.archive,m.textKey].filter((k):k is string=>!!k);
+        if (keys.length) await bucket.delete(keys).catch(()=>{});
+        return {error:'保存失败，未发送，请重试'};
+    }
+    // Claim before handing the message to the provider. Never replay the send on a lost response.
+    const claimed=await change(bucket,snap,data=>{
+        if ((data.pair && channel(data.pair)!==input.channel) || data.messages.some(x=>x.nonce===m.nonce) ||
+            (parent && !data.messages.some(x=>x.thread===thread))) return {result:false};
+        data.pair=pair;
+        m.seq=data.next++;
+        data.messages.push(m);
+        return {result:true,write:true};
+    });
+    if (!claimed) {
+        const keys=[m.archive,m.textKey].filter((k):k is string=>!!k);
+        if (keys.length) await bucket.delete(keys);
+        return {error:'消息已处理或会话有变化，请刷新'};
+    }
+    let state='unknown';
+    try {
+        await deliver({sender:pair.sender,peer:pair.peer,subject,headers,text:input.text||'请查看附件。',attachments:upload?.delivery});
+        state='sent';
+    } catch { /* The provider may have accepted the message. Do not retry. */ }
+    await change(bucket,await catalog(db,bucket),data=>{
+        const item=data.messages.find(x=>x.seq===m.seq && x.nonce===m.nonce);
+        if (item) item.state=state;
+        return {result:null,write:!!item};
+    });
     return {thread,state};
 }

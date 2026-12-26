@@ -13,6 +13,7 @@ import { api as adminApi } from './admin_api';
 import { api as apiSendMail, sendMail } from './mails_api/send_mail_api'
 import { getDomains } from './utils'
 import { readDot, sendDot, downloadDot } from './dot-mail'
+import { manageDot } from './dot-storage'
 import { api as telegramApi } from './telegram_api'
 
 import i18n from './i18n';
@@ -295,6 +296,9 @@ export class DashboardMailEntrypoint extends WorkerEntrypoint<Bindings> {
     async getDotFile(seq:number, index?:number) {
         return downloadDot(this.env.DB,this.env.R2,seq,index);
     }
+    async manageDot(input: Parameters<typeof manageDot>[2]) {
+        return manageDot(this.env.DB, this.env.R2, input);
+    }
     // A separate method prevents an older deployment silently sending just the text.
     async sendDotWithFiles(input: Parameters<typeof sendDot>[2]) {
         if (!input.files?.length) return {error:'附件不能为空'};
@@ -307,7 +311,7 @@ export class DashboardMailEntrypoint extends WorkerEntrypoint<Bindings> {
         } as unknown as Context<HonoCustomType>;
         return sendDot(this.env.DB, getDomains(c), input, mail => sendMail(c, mail.sender, {
             from_name: '', to_name: '', to_mail: mail.peer, content: mail.text, subject: mail.subject, is_html: false,
-        }, { isAdmin: true, threadHeaders: mail.headers, dotFiles: mail.attachments }), this.env.R2);
+        }, { isAdmin: true, threadHeaders: mail.headers, dotFiles: mail.attachments, dotArchive: true }), this.env.R2);
     }
 
     async getInboxPage(input: { address?: string; limit?: number; offset?: number }) { return getDashboardInbox(this.env, input); }

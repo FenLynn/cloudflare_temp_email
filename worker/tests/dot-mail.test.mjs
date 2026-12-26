@@ -1,3 +1,5 @@
+import { manageDot, expireDotFiles } from '../src/dot-storage.ts'
+import { indexKey, retention, resultStatus } from '../src/dot-catalog.ts'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
@@ -30,10 +32,30 @@ function setup(t) {
   const sent = []
   const seed = (to=peer) => db.prepare('INSERT INTO sendbox(address,raw) VALUES (?,?)').run(sender,JSON.stringify({to_mail:to}))
   const objects=new Map()
+  let counter=0
   const bucket={
-    async put(k,v){objects.set(k,new Uint8Array(v));return {}},
-    async get(k,{range}={}){const v=objects.get(k);return v && new Response(range ? v.slice(range.offset,range.offset+range.length) : v)},
-    async delete(k){objects.delete(k)}
+    async put(k,v,{onlyIf}={}){
+      const current=objects.get(k)
+      if (onlyIf?.etagMatches && current?.etag!==onlyIf.etagMatches) return null
+      if (onlyIf?.etagDoesNotMatch==='*' && current) return null
+      const bytes=typeof v==='string'?new TextEncoder().encode(v):new Uint8Array(v)
+      const obj={key:k,size:bytes.length,bytes,etag:'e'+(++counter),uploaded:new Date()}
+      objects.set(k,obj)
+      return obj
+    },
+    async get(k,{range}={}){
+      const obj=objects.get(k)
+      if(!obj)return null
+      const bytes=obj.bytes
+      return Object.assign(new Response(range ? bytes.slice(range.offset,range.offset+range.length) : bytes),obj)
+    },
+    async head(k){return objects.get(k)||null},
+    async list({prefix,cursor}){
+      const filtered=[...objects.values()].filter(o=>o.key.startsWith(prefix))
+      const i=Number(cursor||0)
+      return {objects:filtered.slice(i,i+2),truncated:i+2<filtered.length,cursor:String(i+2)}
+    },
+    async delete(k){for (const key of [k].flat())objects.delete(key)}
   }
   const send = (input,deliver=m=>sent.push(m)) => sendDot(DB,domains,input,deliver,bucket)
   const read = (input={}) => readDot(DB,domains,input,bucket)
@@ -44,7 +66,7 @@ test('only one exact outbound pair can be pinned; no user-selected SMTP destinat
   const f=setup(t)
   f.seed('assistant@dotmail.com.evil.test')
   assert.ok((await f.read()).error)
-  assert.equal(await acceptDotReply(f.DB,sender,raw('welcome')),false)
+  assert.equal(await acceptDotReply(f.DB,sender,raw('welcome'),f.bucket),false)
   f.seed()
   assert.equal((await f.read()).channel,channel)
   assert.ok((await f.send({...cmd(),channel:'fake'})).error)
@@ -57,9 +79,9 @@ test('parallel tasks, out-of-order replies, subject fallback, second device and 
   const f=setup(t);f.seed()
   const a=await f.send(cmd()), b=await f.send(cmd('2'))
   const letter = raw('b','In-Reply-To: '+f.sent[1].headers['Message-ID']+'\r\n')
-  assert.equal(await acceptDotReply(f.DB,sender,letter),true)
-  assert.equal(await acceptDotReply(f.DB,sender,letter),true)
-  assert.equal(await acceptDotReply(f.DB,sender,raw('a','Subject: Re: '+f.sent[0].subject+'\r\n')),true)
+  assert.equal(await acceptDotReply(f.DB,sender,letter,f.bucket),true)
+  assert.equal(await acceptDotReply(f.DB,sender,letter,f.bucket),true)
+  assert.equal(await acceptDotReply(f.DB,sender,raw('a','Subject: Re: '+f.sent[0].subject+'\r\n'),f.bucket),true)
   const view=await f.read()
   assert.equal(view.active,a.thread)
   assert.equal(view.messages.length,2)
@@ -67,7 +89,7 @@ test('parallel tasks, out-of-order replies, subject fallback, second device and 
   assert.equal((await f.read({version:view.version})).unchanged,true)
   const other=await f.read({thread:b.thread})
   assert.equal(other.messages.length,2)
-  assert.equal((await f.read({original:other.messages[1].seq})).original,letter)
+  assert.ok((await f.read({original:other.messages[1].seq})).error) // no raw copy for text
   assert.ok((await f.read({original:other.messages[0].seq})).error)
   f.seed('another@dotmail.com')
   await f.send(cmd('3',b.thread))
@@ -75,7 +97,7 @@ test('parallel tasks, out-of-order replies, subject fallback, second device and 
   assert.equal(f.sent[2].headers['In-Reply-To'],'<b@example.org>')
   assert.equal(f.sent[2].headers.References,'<b@example.org>')
   assert.equal((await f.read({thread:b.thread,before:other.messages[1].seq})).messages.length,1)
-  assert.equal(await acceptDotReply(f.DB,sender,raw('x')),true)
+  assert.equal(await acceptDotReply(f.DB,sender,raw('x'),f.bucket),true)
   assert.equal((await f.read()).threads.length,3)
 })
 
@@ -84,7 +106,7 @@ test('only successfully archived Dot replies are already read and excluded from 
   const env = {DB:f.DB, MAIL_EVENTS_ENABLED:true}
   await ensureMailEvents(env)
   const receive=async(address,text)=>{
-    if(await acceptDotReply(f.DB,address,text))return
+    if(await acceptDotReply(f.DB,address,text,f.bucket))return
     f.db.prepare('INSERT INTO raw_mails(address,raw) VALUES (?,?)').run(address,text)
   }
   await receive(sender,raw('otp','','auth@example.test'))
@@ -94,7 +116,8 @@ test('only successfully archived Dot replies are already read and excluded from 
   assert.equal(inbox.count,2)
   assert.equal((await listPendingMailEvents(env)).items.length,2)
   assert.equal(inbox.results.some(m=>m.raw.includes('<reply@')),false)
-  assert.ok(f.db.prepare("SELECT read_at FROM dashboard_dot_messages WHERE state='received'").get().read_at)
+  assert.equal((await f.read()).messages.at(-1).state,'received')
+  assert.equal(f.db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE name LIKE 'dashboard_dot_%'").get().n,0)
 })
 
 test('concurrent dispatch and uncertain delivery never trigger a second send',async t=>{
@@ -117,7 +140,7 @@ test('large Dot reply is read immediately, with one private raw object and no or
     Buffer.alloc(2000000,19).toString('base64'),'--test--',''].join('\r\n')
   const bytes = new TextEncoder().encode(letter).buffer
   await assert.rejects(acceptDotReply(f.DB,sender,bytes),/unavailable/)
-  assert.equal(await acceptDotReply(f.DB,sender,bytes,{put:async()=>null}).catch(()=> 'error'),'error')
+  assert.equal(await acceptDotReply(f.DB,sender,bytes,{...f.bucket,put:async()=>null}).catch(()=> 'error'),'error')
   assert.equal((await f.read()).messages.length,1)
   for(let i=0;i<2;i++) assert.equal(await acceptDotReply(f.DB,sender,bytes,f.bucket),true)
   const view=await f.read()
@@ -127,15 +150,14 @@ test('large Dot reply is read immediately, with one private raw object and no or
   assert.equal(m.archiveBytes,bytes.byteLength)
   assert.equal(m.body,'results')
   assert.ok(JSON.stringify(view).length<2048)
-  assert.equal(f.objects.size,1)
-  const row=f.db.prepare("SELECT original,read_at FROM dashboard_dot_messages WHERE state='received'").get()
-  assert.ok(row.read_at && row.original===null)
+  assert.equal(f.objects.size,2)
+  assert.equal(m.state,'received')
   assert.equal((await getDashboardInbox(env)).count,0)
   assert.equal((await listPendingMailEvents(env)).items.length,0)
   assert.equal(await new Response(await downloadDot(f.DB,f.bucket,m.seq)).text()===letter,true)
   assert.equal(await downloadDot(f.DB,f.bucket,m.seq,0),null)
   assert.equal(await acceptDotReply(f.DB,sender,letter.replace(peer,'other@dotmail.com'),f.bucket),false)
-  assert.equal(f.objects.size,1)
+  assert.equal(f.objects.size,2)
 })
 
 test('attachment-only commands keep ordered ranges and never deliver twice',async t=>{
@@ -144,7 +166,7 @@ test('attachment-only commands keep ordered ranges and never deliver twice',asyn
   const input={...cmd(),text:'',files}
   await Promise.all([f.send(input),f.send(input)])
   assert.equal(f.sent.length,1)
-  assert.equal(f.objects.size,1)
+  assert.equal(f.objects.size,2)
   assert.deepEqual(f.sent[0].attachments.map(x=>x.content),files.map(x=>x.data))
   const view=await f.read(),m=view.messages[0]
   assert.equal(view.attachmentsEnabled,true)
@@ -160,9 +182,10 @@ test('attachment-only commands keep ordered ranges and never deliver twice',asyn
 test('invalid and unavailable files never reach transport, safe to retry before dispatch',async t=>{
   const f=setup(t);f.seed()
   const file={name:'report.txt',data:'YQ=='}
-  for (const files of [[],Array(5).fill(file),[{...file,name:'../x.txt'}],[{...file,name:'test.html'}],
+  for (const files of [[],Array(11).fill(file),[{...file,name:'../x.txt'}],[{...file,name:'test.html'}],
     [{...file,data:'----'}],[{...file,data:Buffer.alloc(4194305).toString('base64')}],[{...file,uri:'bad'}]])
     assert.ok((await f.send({...cmd(),files})).error)
+  await f.read()
   const put=f.bucket.put
   f.bucket.put=async()=>{throw Error('offline')}
   assert.ok((await f.send({...cmd(),files:[file]})).error)
@@ -171,4 +194,160 @@ test('invalid and unavailable files never reach transport, safe to retry before 
   f.bucket.put=put
   assert.equal((await f.send({...cmd(),files:[file]})).state,'sent')
   assert.equal(f.sent.length,1)
+})
+
+const file={name:'file.tsv',data:'YQ=='}
+const act=(f,action,opts={})=>manageDot(f.DB,f.bucket,{action,confirm:true,...opts})
+const view=f=>act(f,'storage')
+const textOf=f=>new TextDecoder().decode(f.objects.get(indexKey).bytes)
+
+test('complete report survives 120h expiry; no attachment reads after deadline, no new D1 writes',async t=>{
+  const f=setup(t);f.seed()
+  let time=Date.now()
+  t.mock.method(Date,'now',()=>time)
+  const {thread}=await f.send({...cmd(),files:[file]})
+  const body=['<<<DOT_RESULT_V1>>>','{"status":"completed","title":"result","format":"markdown"}','<<<MARKDOWN>>>',
+    '# Report','a'.repeat(150000),'last paragraph','<<<END_DOT_RESULT>>>'].join('\r\n')
+  const eml=['From: '+peer,'In-Reply-To: '+f.sent[0].headers['Message-ID'],'Message-ID: <report@example.org>',
+    'Content-Type: multipart/mixed; boundary=part','','--part','Content-Type: text/plain; charset=utf-8','',body,
+    '--part','Content-Type: text/plain','Content-Disposition: attachment; filename=raw.txt','','data','--part--',''].join('\r\n')
+  await acceptDotReply(f.DB,sender,eml,f.bucket)
+  const state=await f.read()
+  assert.equal(state.threads[0].resultStatus,'completed')
+  assert.ok(state.messages.at(-1).body.includes('last paragraph'))
+  assert.equal((await view(f)).files,2)
+  assert.equal(state.messages[0].expiresAt,time+retention)
+  time+=5*86400000-1
+  assert.ok(await downloadDot(f.DB,f.bucket,2))
+  time++
+  assert.equal(await downloadDot(f.DB,f.bucket,2),null)
+  assert.equal(await downloadDot(f.DB,f.bucket,1,0),null)
+  await expireDotFiles(f.DB,f.bucket)
+  assert.equal((await view(f)).files,0)
+  assert.equal((await f.read()).messages[1].fileState,'expired')
+  assert.equal((await f.read()).messages[1].body,state.messages[1].body)
+  assert.equal((await act(f,'deleteThread',{thread})).verified,true)
+  assert.equal(f.objects.size,1)
+  assert.ok(!textOf(f).includes(thread))
+  assert.equal(f.db.prepare('SELECT COUNT(*) n FROM sendbox').get().n,1)
+})
+
+test('deleting a conversation purges files, message IDs, text and indexes only within its scope',async t=>{
+  const f=setup(t);f.seed()
+  const {thread}=await f.send({...cmd(),text:'marker-a',files:[file]})
+  const b=await f.send({...cmd('2'),text:'must stay',files:[file]})
+  await f.send({...cmd('3',thread),text:'long'.repeat(2000),files:[file]})
+  const before=await view(f)
+  assert.equal(before.messages,3)
+  assert.equal(before.files,3)
+  assert.equal(before.orphans,0)
+  assert.equal(before.bytes,[...f.objects.values()].reduce((n,o)=>n+o.size,0))
+  assert.ok((await manageDot(f.DB,f.bucket,{action:'deleteThread',thread})).error)
+  assert.equal((await act(f,'clearFiles',{thread,seq:1})).removedFiles,1)
+  assert.equal((await f.read({thread})).messages[0].fileState,'cleared')
+  assert.equal((await view(f)).files,2)
+  assert.ok((await act(f,'deleteAll',{version:before.version})).error)
+  const removed=await act(f,'deleteThread',{thread})
+  assert.equal(removed.verified,true)
+  assert.equal(removed.removedMessages,2)
+  assert.equal(removed.remaining,0)
+  assert.ok(removed.freedBytes>8000)
+  for(const item of [thread,'marker-a',cmd('3').id]) assert.equal(textOf(f).includes(item),false)
+  assert.equal([...f.objects.keys()].some(k=>k.includes(thread)),false)
+  assert.equal((await f.read()).active,b.thread)
+  assert.ok(await downloadDot(f.DB,f.bucket,2,0))
+  assert.equal((await act(f,'clearAllFiles',{version:(await view(f)).version})).verified,true)
+  assert.equal((await f.read()).messages[0].body,'must stay')
+  assert.equal((await act(f,'deleteAll',{version:(await view(f)).version})).verified,true)
+  assert.equal((await view(f)).messages,0)
+  assert.equal(f.objects.size,1)
+  assert.equal((await f.read()).channel,channel)
+})
+
+test('a failed delete stays visible, and cannot report success; orphan cleanup is isolated and paginated',async t=>{
+  const f=setup(t);f.seed()
+  const {thread}=await f.send({...cmd(),files:[file]})
+  const realDelete=f.bucket.delete
+  f.bucket.delete=async()=>{}
+  const result=await act(f,'deleteThread',{thread})
+  assert.ok(result.error && result.remaining===1 && !result.verified)
+  assert.equal((await view(f)).messages,1)
+  f.bucket.delete=realDelete
+  const extra='dot/v2/t/'+thread+'/file/'+'b'.repeat(32)
+  await f.bucket.put(extra,'extra')
+  await f.bucket.put('unrelated/data','private')
+  assert.equal((await view(f)).orphans,1)
+  assert.equal((await act(f,'cleanOrphans')).remaining,1)
+  f.objects.get(extra).uploaded=new Date(0)
+  assert.equal((await act(f,'cleanOrphans')).verified,true)
+  assert.equal((await view(f)).orphanBytes,0)
+  assert.ok((await act(f,'deleteThread',{thread})).verified)
+  assert.ok(f.objects.has('unrelated/data'))
+})
+
+test('result status requires a complete non-quoted result',()=>{
+  const valid='<<<DOT_RESULT_V1>>>\n{"status":"needs_input","title":"x","format":"markdown"}\n<<<MARKDOWN>>>\n$P$\n<<<END_DOT_RESULT>>>'
+  assert.equal(resultStatus(valid),'needs_input')
+  assert.equal(resultStatus(valid.slice(0,-1)),undefined)
+  assert.equal(resultStatus('earlier\n'+valid),undefined)
+  assert.equal(resultStatus(valid.replace('needs_input','bogus')),undefined)
+})
+
+test('legacy MIME migration keeps full text, expires old files and verifies the old archive on deletion',async t=>{
+  const f=setup(t)
+  f.db.exec("CREATE TABLE dashboard_dot_link(id INTEGER PRIMARY KEY,sender TEXT,peer TEXT);"+
+    "CREATE TABLE dashboard_dot_messages(seq INTEGER PRIMARY KEY,nonce TEXT UNIQUE,thread TEXT,title TEXT,state TEXT,body TEXT,mid TEXT,created INTEGER,original TEXT);"+
+    "CREATE TABLE dashboard_dot_assets(nonce TEXT PRIMARY KEY,object_key TEXT,bytes INTEGER,files TEXT);")
+  f.db.prepare('INSERT INTO dashboard_dot_link VALUES(1,?,?)').run(sender,peer)
+  const thread='c'.repeat(32),key='dot/v1/'+crypto.randomUUID()
+  const eml=['From: '+peer,'Content-Type: multipart/mixed; boundary=p','','--p','Content-Type: text/plain','','a'.repeat(120000),
+    'end of report','--p','Content-Type: text/plain','Content-Disposition: attachment; filename=a.txt','','content','--p--',''].join('\r\n')
+  f.db.prepare("INSERT INTO dashboard_dot_messages VALUES(7,'mail:test',?,'title','received','old truncated text','<old@example.test>',1000000,NULL)").run(thread)
+  f.db.prepare("INSERT INTO dashboard_dot_assets VALUES('mail:test',?,?,NULL)").run(key,eml.length)
+  await f.bucket.put(key,eml)
+  let now=Date.now()
+  t.mock.method(Date,'now',()=>now)
+  const first=await f.read()
+  assert.ok(first.messages[0].body.endsWith('end of report'))
+  assert.equal(first.messages[0].expiresAt,now+5*86400000)
+  assert.equal((await view(f)).legacy.assets,1)
+  now+=retention
+  await expireDotFiles(f.DB,f.bucket)
+  assert.equal(f.objects.has(key),false)
+  const state=await view(f)
+  assert.equal(state.legacy.assets,0)
+  assert.equal(state.legacy.messages,1)
+  assert.equal((await f.read()).messages[0].body,first.messages[0].body)
+  assert.ok((await act(f,'deleteAll',{version:state.version})).verified)
+  assert.equal((await view(f)).legacy.messages,0)
+  assert.equal(f.objects.size,1)
+})
+
+test('partial deletion remains retryable without losing another thread',async t=>{
+  const f=setup(t); f.seed()
+  const {thread}=await f.send({...cmd(),text:'x'.repeat(6000),files:[file]})
+  await f.send(cmd('2'))
+  const real=f.bucket.delete
+  f.bucket.delete=async list=>{await real([list[0]]); throw Error('connection lost')}
+  assert.ok((await act(f,'deleteThread',{thread})).error)
+  assert.equal((await view(f)).missing,1)
+  f.bucket.delete=real
+  assert.ok((await act(f,'deleteThread',{thread})).verified)
+  assert.equal((await view(f)).missing,0)
+  assert.equal((await f.read()).messages[0].body,'hello 2')
+})
+
+test('concurrent changes invalidate stale claims without resurrecting a deleted thread',async t=>{
+  const f=setup(t);f.seed()
+  await Promise.all([f.send(cmd('1')),f.send(cmd('2'))])
+  assert.equal(f.sent.length,2)
+  const v=await view(f)
+  assert.equal(v.messages,2)
+  const before=await f.read({thread:cmd('1').id})
+  await act(f,'deleteThread',{thread:cmd('1').id})
+  const next=await f.read({thread:cmd('1').id,version:before.version})
+  assert.equal(next.active,'')
+  assert.equal(next.messages.length,0)
+  assert.equal(next.threads.length,1)
+  assert.ok((await act(f,'deleteAll',{version:v.version})).error)
 })

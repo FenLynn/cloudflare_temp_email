@@ -139,6 +139,7 @@ export const sendMail = async (
         isAdmin?: boolean
         threadHeaders?: Record<string, string>
         dotFiles?: DeliveryFile[]
+        dotArchive?: boolean
     }
 ): Promise<void> => {
     const msgs = i18n.getMessagesbyContext(c);
@@ -238,6 +239,8 @@ export const sendMail = async (
     }
     // update address updated_at
     updateAddressUpdatedAt(c, address);
+    // Only the private Dot entrypoint sets this. The task is already saved in R2.
+    if (options?.dotArchive) return;
     // save to sendbox
     try {
         const reqIp = c.req.raw.headers.get("cf-connecting-ip")

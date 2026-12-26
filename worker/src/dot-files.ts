@@ -4,7 +4,7 @@ export type DotFile = { name: string; data: string };
 export type DeliveryFile = { filename: string; content: string; mimeType: string };
 const types: Record<string, string> = {
     png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif',
-    pdf: 'application/pdf', txt: 'text/plain', md: 'text/markdown', csv: 'text/csv', json: 'application/json',
+    pdf: 'application/pdf', txt: 'text/plain', md: 'text/markdown', csv: 'text/csv', tsv: 'text/tab-separated-values', json: 'application/json',
     docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
     xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation', zip: 'application/zip'
@@ -13,7 +13,7 @@ const limit = 4 * 1024 * 1024;
 
 // The transport receives base64, but the archive keeps just one binary object per message.
 export function prepareDotFiles(input: DotFile[]) {
-    if (!Array.isArray(input) || !input.length || input.length > 4) throw new Error('每次可发送 1 至 4 个附件');
+    if (!Array.isArray(input) || !input.length || input.length > 10) throw new Error('每次可发送 1 至 10 个附件');
     const delivery: DeliveryFile[] = [];
     const parts: Buffer[] = [];
     const files = [];
@@ -34,22 +34,4 @@ export function prepareDotFiles(input: DotFile[]) {
         total += bytes.length;
     }
     return { files, delivery, bytes:Buffer.concat(parts, total) };
-}
-
-export async function dotFile(db:D1Database, bucket:R2Bucket | undefined, seq:number, index?:number) {
-    if (!Number.isSafeInteger(seq) || seq < 1) return null;
-    const row = await db.prepare('SELECT m.state,m.original,a.object_key,a.files FROM dashboard_dot_messages m LEFT JOIN dashboard_dot_assets a ON a.nonce=m.nonce WHERE m.seq=?')
-        .bind(seq).first<{state:string;original:string|null;object_key:string|null;files:string|null}>();
-    if (!row) return null;
-    if (row.state === 'received' && index === undefined) {
-        if (row.original) return new Response(row.original).body;
-        if (row.object_key && bucket) return (await bucket.get(row.object_key))?.body ?? null;
-        return null;
-    }
-    if (!bucket || row.state === 'received' || !row.object_key || !row.files ||
-        index === undefined || !Number.isInteger(index) || index < 0 || index >= 4) return null;
-    const files = JSON.parse(row.files) as {size:number}[];
-    if (!files[index]) return null;
-    const offset = files.slice(0,index).reduce((n,f)=>n+f.size,0);
-    return (await bucket.get(row.object_key,{range:{offset,length:files[index].size}}))?.body ?? null;
 }

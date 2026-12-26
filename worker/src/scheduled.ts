@@ -5,9 +5,11 @@ import { getJsonSetting } from './utils';
 import { CleanupSettings } from './models';
 import { executeCustomSqlCleanup } from './admin_api/cleanup_api';
 import { dispatchMailEvents } from './mail-events';
+import { expireDotFiles } from './dot-storage';
 
 export async function scheduled(event: ScheduledEvent, env: Bindings, ctx: any) {
     ctx.waitUntil(dispatchMailEvents(env).catch(() => console.error('Mail event retry failed')));
+    if (env.R2) ctx.waitUntil(expireDotFiles(env.DB,env.R2).catch(() => console.error('Dot file expiration incomplete')));
     console.log("Scheduled event: ", event);
     const autoCleanupSetting = await getJsonSetting<CleanupSettings>(
         { env: env, } as Context<HonoCustomType>,
