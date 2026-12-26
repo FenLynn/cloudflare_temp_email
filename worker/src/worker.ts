@@ -12,7 +12,7 @@ import { api as userApi } from './user_api';
 import { api as adminApi } from './admin_api';
 import { api as apiSendMail, sendMail } from './mails_api/send_mail_api'
 import { getDomains } from './utils'
-import { readDot, sendDot } from './dot-mail'
+import { readDot, sendDot, downloadDot } from './dot-mail'
 import { api as telegramApi } from './telegram_api'
 
 import i18n from './i18n';
@@ -290,7 +290,15 @@ export class DashboardMailEntrypoint extends WorkerEntrypoint<Bindings> {
     // Internal service binding only. Never mount this as a public mail API.
     async getDotChat(input: Parameters<typeof readDot>[2]) {
         const c = { env:this.env } as Context<HonoCustomType>;
-        return readDot(this.env.DB, getDomains(c), input);
+        return readDot(this.env.DB, getDomains(c), input, this.env.R2);
+    }
+    async getDotFile(seq:number, index?:number) {
+        return downloadDot(this.env.DB,this.env.R2,seq,index);
+    }
+    // A separate method prevents an older deployment silently sending just the text.
+    async sendDotWithFiles(input: Parameters<typeof sendDot>[2]) {
+        if (!input.files?.length) return {error:'附件不能为空'};
+        return this.sendDotTask(input);
     }
     async sendDotTask(input: Parameters<typeof sendDot>[2]) {
         const c = {
@@ -299,7 +307,7 @@ export class DashboardMailEntrypoint extends WorkerEntrypoint<Bindings> {
         } as unknown as Context<HonoCustomType>;
         return sendDot(this.env.DB, getDomains(c), input, mail => sendMail(c, mail.sender, {
             from_name: '', to_name: '', to_mail: mail.peer, content: mail.text, subject: mail.subject, is_html: false,
-        }, { isAdmin: true, threadHeaders: mail.headers }));
+        }, { isAdmin: true, threadHeaders: mail.headers, dotFiles: mail.attachments }), this.env.R2);
     }
 
     async getInboxPage(input: { address?: string; limit?: number; offset?: number }) { return getDashboardInbox(this.env, input); }

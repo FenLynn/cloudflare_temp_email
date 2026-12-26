@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
-import { readDot, sendDot, acceptDotReply } from '../src/dot-mail.ts'
+import { readDot, sendDot, acceptDotReply, downloadDot } from '../src/dot-mail.ts'
 import { ensureMailEvents, listPendingMailEvents } from '../src/mail-events.ts'
 import { getDashboardInbox } from '../src/dashboard-inbox.ts'
 
@@ -25,13 +25,19 @@ function setup(t) {
         async all(){return {results:db.prepare(sql).all(...args)}}
       }
     },
-    async batch(list){for(const q of list)await q.run()}
+    async batch(list){const out=[];for(const q of list)out.push(await q.run());return out}
   }
   const sent = []
   const seed = (to=peer) => db.prepare('INSERT INTO sendbox(address,raw) VALUES (?,?)').run(sender,JSON.stringify({to_mail:to}))
-  const send = (input,deliver=m=>sent.push(m)) => sendDot(DB,domains,input,deliver)
-  const read = (input={}) => readDot(DB,domains,input)
-  return {db,DB,seed,sent,send,read}
+  const objects=new Map()
+  const bucket={
+    async put(k,v){objects.set(k,new Uint8Array(v));return {}},
+    async get(k,{range}={}){const v=objects.get(k);return v && new Response(range ? v.slice(range.offset,range.offset+range.length) : v)},
+    async delete(k){objects.delete(k)}
+  }
+  const send = (input,deliver=m=>sent.push(m)) => sendDot(DB,domains,input,deliver,bucket)
+  const read = (input={}) => readDot(DB,domains,input,bucket)
+  return {db,DB,seed,sent,send,read,bucket,objects}
 }
 
 test('only one exact outbound pair can be pinned; no user-selected SMTP destination', async t=>{
@@ -99,4 +105,70 @@ test('concurrent dispatch and uncertain delivery never trigger a second send',as
   assert.ok((await f.send({...cmd(),text:'changed'})).error)
   assert.equal(n,1)
   assert.equal((await f.read()).messages.length,1)
+})
+
+test('large Dot reply is read immediately, with one private raw object and no ordinary mail event',async t=>{
+  const f=setup(t);f.seed();const {thread}=await f.send(cmd())
+  const env={DB:f.DB,MAIL_EVENTS_ENABLED:true}
+  await ensureMailEvents(env)
+  const letter = ['From: Dot <'+peer+'>','Message-ID: <big@example.org>','In-Reply-To: '+f.sent[0].headers['Message-ID'],
+    'Content-Type: multipart/mixed; boundary=test','','--test','Content-Type: text/plain','','results','--test',
+    'Content-Type: application/pdf','Content-Disposition: attachment; filename=test.pdf','Content-Transfer-Encoding: base64','',
+    Buffer.alloc(2000000,19).toString('base64'),'--test--',''].join('\r\n')
+  const bytes = new TextEncoder().encode(letter).buffer
+  await assert.rejects(acceptDotReply(f.DB,sender,bytes),/unavailable/)
+  assert.equal(await acceptDotReply(f.DB,sender,bytes,{put:async()=>null}).catch(()=> 'error'),'error')
+  assert.equal((await f.read()).messages.length,1)
+  for(let i=0;i<2;i++) assert.equal(await acceptDotReply(f.DB,sender,bytes,f.bucket),true)
+  const view=await f.read()
+  assert.equal(view.active,thread)
+  assert.equal(view.messages.length,2)
+  const m=view.messages[1]
+  assert.equal(m.archiveBytes,bytes.byteLength)
+  assert.equal(m.body,'results')
+  assert.ok(JSON.stringify(view).length<2048)
+  assert.equal(f.objects.size,1)
+  const row=f.db.prepare("SELECT original,read_at FROM dashboard_dot_messages WHERE state='received'").get()
+  assert.ok(row.read_at && row.original===null)
+  assert.equal((await getDashboardInbox(env)).count,0)
+  assert.equal((await listPendingMailEvents(env)).items.length,0)
+  assert.equal(await new Response(await downloadDot(f.DB,f.bucket,m.seq)).text()===letter,true)
+  assert.equal(await downloadDot(f.DB,f.bucket,m.seq,0),null)
+  assert.equal(await acceptDotReply(f.DB,sender,letter.replace(peer,'other@dotmail.com'),f.bucket),false)
+  assert.equal(f.objects.size,1)
+})
+
+test('attachment-only commands keep ordered ranges and never deliver twice',async t=>{
+  const f=setup(t);f.seed()
+  const files=[{name:'照片.png',data:'AQID'},{name:'note.txt',data:'aGk='}]
+  const input={...cmd(),text:'',files}
+  await Promise.all([f.send(input),f.send(input)])
+  assert.equal(f.sent.length,1)
+  assert.equal(f.objects.size,1)
+  assert.deepEqual(f.sent[0].attachments.map(x=>x.content),files.map(x=>x.data))
+  const view=await f.read(),m=view.messages[0]
+  assert.equal(view.attachmentsEnabled,true)
+  assert.deepEqual(m.files.map(x=>x.size),[3,2])
+  assert.equal(JSON.stringify(view).includes('AQID'),false)
+  for(const [i,file] of files.entries()) {
+    const stream=await downloadDot(f.DB,f.bucket,m.seq,i)
+    assert.equal(Buffer.from(await new Response(stream).arrayBuffer()).toString('base64'),file.data)
+  }
+  for(const i of [undefined,2,-1,4]) assert.equal(await downloadDot(f.DB,f.bucket,m.seq,i),null)
+})
+
+test('invalid and unavailable files never reach transport, safe to retry before dispatch',async t=>{
+  const f=setup(t);f.seed()
+  const file={name:'report.txt',data:'YQ=='}
+  for (const files of [[],Array(5).fill(file),[{...file,name:'../x.txt'}],[{...file,name:'test.html'}],
+    [{...file,data:'----'}],[{...file,data:Buffer.alloc(4194305).toString('base64')}],[{...file,uri:'bad'}]])
+    assert.ok((await f.send({...cmd(),files})).error)
+  const put=f.bucket.put
+  f.bucket.put=async()=>{throw Error('offline')}
+  assert.ok((await f.send({...cmd(),files:[file]})).error)
+  assert.equal((await f.read()).messages.length,0)
+  assert.equal(f.sent.length,0)
+  f.bucket.put=put
+  assert.equal((await f.send({...cmd(),files:[file]})).state,'sent')
+  assert.equal(f.sent.length,1)
 })

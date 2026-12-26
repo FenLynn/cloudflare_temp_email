@@ -3,6 +3,7 @@ import { Jwt } from 'hono/utils/jwt'
 import { createMimeMessage } from 'mimetext';
 import { Resend } from 'resend';
 import { WorkerMailer, WorkerMailerOptions } from 'worker-mailer';
+import type { DeliveryFile } from '../dot-files';
 
 import i18n from '../i18n';
 import { CONSTANTS } from '../constants'
@@ -45,7 +46,7 @@ export const sendMailToVerifyAddress = async (
         from_name: string, to_mail: string, to_name: string,
         subject: string, content: string, is_html: boolean
     },
-    headers?: Record<string, string>
+    headers?: Record<string, string>, dotFiles?: DeliveryFile[]
 ): Promise<void> => {
     const {
         from_name, to_mail, to_name,
@@ -60,6 +61,9 @@ export const sendMailToVerifyAddress = async (
         contentType: is_html ? 'text/html' : 'text/plain',
         data: content
     });
+    for (const file of dotFiles || []) msg.addAttachment({
+        filename: file.filename, contentType: file.mimeType, data: file.content
+    });
     const { EmailMessage } = await import('cloudflare:email');
     const message = new EmailMessage(address, to_mail, msg.asRaw());
     await c.env.SEND_MAIL.send(message);
@@ -71,7 +75,7 @@ const sendMailByResend = async (
         from_name: string, to_mail: string, to_name: string,
         subject: string, content: string, is_html: boolean
     },
-    headers?: Record<string, string>
+    headers?: Record<string, string>, dotFiles?: DeliveryFile[]
 ): Promise<void> => {
     const mailDomain = address.split("@")[1];
     const token = c.env[
@@ -83,6 +87,7 @@ const sendMailByResend = async (
         to: reqJson.to_name ? `${reqJson.to_name} <${reqJson.to_mail}>` : reqJson.to_mail,
         subject: reqJson.subject,
         ...(headers ? { headers } : {}),
+        ...(dotFiles ? { attachments: dotFiles.map(({filename,content,mimeType}) => ({filename,content,contentType:mimeType})) } : {}),
         ...(reqJson.is_html ? {
             html: reqJson.content,
         } : {
@@ -102,7 +107,7 @@ const sendMailBySmtp = async (
         subject: string, content: string, is_html: boolean
     },
     smtpOptions: WorkerMailerOptions,
-    headers?: Record<string, string>
+    headers?: Record<string, string>, dotFiles?: DeliveryFile[]
 ): Promise<void> => {
     await WorkerMailer.send(
         smtpOptions,
@@ -117,6 +122,7 @@ const sendMailBySmtp = async (
             },
             subject: reqJson.subject,
             ...(headers ? { headers } : {}),
+            ...(dotFiles ? { attachments:dotFiles } : {}),
             text: reqJson.is_html ? undefined : reqJson.content,
             html: reqJson.is_html ? reqJson.content : undefined
         }
@@ -132,6 +138,7 @@ export const sendMail = async (
     options?: {
         isAdmin?: boolean
         threadHeaders?: Record<string, string>
+        dotFiles?: DeliveryFile[]
     }
 ): Promise<void> => {
     const msgs = i18n.getMessagesbyContext(c);
@@ -193,7 +200,7 @@ export const sendMail = async (
     if (c.env.SEND_MAIL) {
         const verifiedAddressList = await getJsonSetting(c, CONSTANTS.VERIFIED_ADDRESS_LIST_KEY) || [];
         if (verifiedAddressList.includes(to_mail)) {
-            await sendMailToVerifyAddress(c, address, reqJson, options?.threadHeaders);
+            await sendMailToVerifyAddress(c, address, reqJson, options?.threadHeaders, options?.dotFiles);
             sendByVerifiedAddressList = true;
         }
     }
@@ -204,10 +211,10 @@ export const sendMail = async (
     }
     // send by resend
     else if (resendEnabled) {
-        await sendMailByResend(c, address, reqJson, options?.threadHeaders);
+        await sendMailByResend(c, address, reqJson, options?.threadHeaders, options?.dotFiles);
     }
     else if (smtpConfig) {
-        await sendMailBySmtp(c, address, reqJson, smtpConfig, options?.threadHeaders);
+        await sendMailBySmtp(c, address, reqJson, smtpConfig, options?.threadHeaders, options?.dotFiles);
     }
     else {
         if (c.env.SEND_MAIL) {

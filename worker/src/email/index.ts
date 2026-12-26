@@ -21,14 +21,18 @@ async function email(message: ForwardableEmailMessage, env: Bindings, ctx: Execu
         console.log(`Reject message from ${message.from} to ${message.to}`);
         return;
     }
-    const rawEmail = await new Response(message.raw).text();
-    const parsedEmailContext: ParsedEmailContext = {
-        rawEmail: rawEmail
+    const dotCandidate = /^dot@/i.test(message.to) && !getBooleanValue(env.REMOVE_ALL_ATTACHMENT) &&
+        /@(?:[a-z0-9-]{1,63}\.)?dotmail\.com\b/i.test(message.headers.get('From') || '');
+    const source = new Response(message.raw);
+    const raw = dotCandidate ? await source.arrayBuffer() : await source.text();
+    // Junk checks use headers only. Don't decode a large attachment twice in a Worker.
+    const checkContext: ParsedEmailContext = {
+        rawEmail: typeof raw === 'string' ? raw : new TextDecoder().decode(raw.slice(0, 96 * 1024)).split(/\r?\n\r?\n/,1)[0] + '\r\n\r\n'
     };
 
     // check if junk mail
     try {
-        const is_junk = await check_if_junk_mail(env, message.to, parsedEmailContext, message.headers.get("Message-ID"));
+        const is_junk = await check_if_junk_mail(env, message.to, checkContext, message.headers.get("Message-ID"));
         if (is_junk) {
             message.setReject("Junk mail");
             console.log(`Junk mail from ${message.from} to ${message.to}`);
@@ -57,13 +61,17 @@ async function email(message: ForwardableEmailMessage, env: Bindings, ctx: Execu
         console.error("check unknown address mail error", error);
     }
 
-    // A successfully archived Dot reply is already read, not a second inbox item.
-    // Oversized messages and failed imports retain the normal delivery path.
-    if (/^dot@/i.test(message.to) && message.rawSize < 1800000 && !getBooleanValue(env.REMOVE_ALL_ATTACHMENT)) {
+    // Do not turn an archive error into an ordinary notification or strip the file.
+    if (dotCandidate) {
         try {
-            if (await acceptDotReply(env.DB, message.to, rawEmail)) return;
-        } catch { console.warn("Dot archive unavailable, delivering to inbox"); }
+            if (await acceptDotReply(env.DB, message.to, raw, env.R2)) return;
+        } catch {
+            message.setReject('Dot archive temporarily unavailable. Please resend later.');
+            return;
+        }
     }
+    const rawEmail = typeof raw === 'string' ? raw : new TextDecoder().decode(raw);
+    const parsedEmailContext: ParsedEmailContext = dotCandidate ? {rawEmail} : checkContext;
 
     // remove attachment if configured or size > 2MB
     try {

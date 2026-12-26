@@ -7,6 +7,7 @@ type UserRole = {
 type Bindings = {
     // bindings
     DB: D1Database
+    R2?: R2Bucket
     KV: KVNamespace
     RATE_LIMITER: any
     SEND_MAIL: any
