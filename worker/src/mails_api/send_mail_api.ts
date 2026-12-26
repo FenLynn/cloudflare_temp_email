@@ -44,7 +44,8 @@ export const sendMailToVerifyAddress = async (
     reqJson: {
         from_name: string, to_mail: string, to_name: string,
         subject: string, content: string, is_html: boolean
-    }
+    },
+    headers?: Record<string, string>
 ): Promise<void> => {
     const {
         from_name, to_mail, to_name,
@@ -54,6 +55,7 @@ export const sendMailToVerifyAddress = async (
     msg.setSender(from_name ? { name: from_name, addr: address } : address);
     msg.setRecipient(to_name ? { name: to_name, addr: to_mail } : to_mail);
     msg.setSubject(subject);
+    for (const [name, value] of Object.entries(headers || {})) msg.setHeader(name, value);
     msg.addMessage({
         contentType: is_html ? 'text/html' : 'text/plain',
         data: content
@@ -68,7 +70,8 @@ const sendMailByResend = async (
     reqJson: {
         from_name: string, to_mail: string, to_name: string,
         subject: string, content: string, is_html: boolean
-    }
+    },
+    headers?: Record<string, string>
 ): Promise<void> => {
     const mailDomain = address.split("@")[1];
     const token = c.env[
@@ -79,6 +82,7 @@ const sendMailByResend = async (
         from: reqJson.from_name ? `${reqJson.from_name} <${address}>` : address,
         to: reqJson.to_name ? `${reqJson.to_name} <${reqJson.to_mail}>` : reqJson.to_mail,
         subject: reqJson.subject,
+        ...(headers ? { headers } : {}),
         ...(reqJson.is_html ? {
             html: reqJson.content,
         } : {
@@ -97,7 +101,8 @@ const sendMailBySmtp = async (
         from_name: string, to_mail: string, to_name: string,
         subject: string, content: string, is_html: boolean
     },
-    smtpOptions: WorkerMailerOptions
+    smtpOptions: WorkerMailerOptions,
+    headers?: Record<string, string>
 ): Promise<void> => {
     await WorkerMailer.send(
         smtpOptions,
@@ -111,6 +116,7 @@ const sendMailBySmtp = async (
                 email: reqJson.to_mail
             },
             subject: reqJson.subject,
+            ...(headers ? { headers } : {}),
             text: reqJson.is_html ? undefined : reqJson.content,
             html: reqJson.is_html ? reqJson.content : undefined
         }
@@ -125,6 +131,7 @@ export const sendMail = async (
     },
     options?: {
         isAdmin?: boolean
+        threadHeaders?: Record<string, string>
     }
 ): Promise<void> => {
     const msgs = i18n.getMessagesbyContext(c);
@@ -186,7 +193,7 @@ export const sendMail = async (
     if (c.env.SEND_MAIL) {
         const verifiedAddressList = await getJsonSetting(c, CONSTANTS.VERIFIED_ADDRESS_LIST_KEY) || [];
         if (verifiedAddressList.includes(to_mail)) {
-            await sendMailToVerifyAddress(c, address, reqJson);
+            await sendMailToVerifyAddress(c, address, reqJson, options?.threadHeaders);
             sendByVerifiedAddressList = true;
         }
     }
@@ -197,10 +204,10 @@ export const sendMail = async (
     }
     // send by resend
     else if (resendEnabled) {
-        await sendMailByResend(c, address, reqJson);
+        await sendMailByResend(c, address, reqJson, options?.threadHeaders);
     }
     else if (smtpConfig) {
-        await sendMailBySmtp(c, address, reqJson, smtpConfig);
+        await sendMailBySmtp(c, address, reqJson, smtpConfig, options?.threadHeaders);
     }
     else {
         if (c.env.SEND_MAIL) {

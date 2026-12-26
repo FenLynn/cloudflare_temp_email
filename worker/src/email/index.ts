@@ -1,6 +1,6 @@
 import { Context } from "hono";
 
-import { getJsonSetting } from "../utils";
+import { getBooleanValue, getJsonSetting } from "../utils";
 import { sendMailToTelegram } from "../telegram_api";
 import { auto_reply } from "./auto_reply";
 import { isBlocked } from "./black_list";
@@ -12,6 +12,7 @@ import { forwardEmail } from "./forward";
 import { EmailRuleSettings } from "../models";
 import { CONSTANTS } from "../constants";
 import { ensureMailEvents, dispatchMailEvents } from "../mail-events";
+import { acceptDotReply } from "../dot-mail";
 
 
 async function email(message: ForwardableEmailMessage, env: Bindings, ctx: ExecutionContext) {
@@ -54,6 +55,14 @@ async function email(message: ForwardableEmailMessage, env: Bindings, ctx: Execu
         }
     } catch (error) {
         console.error("check unknown address mail error", error);
+    }
+
+    // A successfully archived Dot reply is already read, not a second inbox item.
+    // Oversized messages and failed imports retain the normal delivery path.
+    if (/^dot@/i.test(message.to) && message.rawSize < 1800000 && !getBooleanValue(env.REMOVE_ALL_ATTACHMENT)) {
+        try {
+            if (await acceptDotReply(env.DB, message.to, rawEmail)) return;
+        } catch { console.warn("Dot archive unavailable, delivering to inbox"); }
     }
 
     // remove attachment if configured or size > 2MB

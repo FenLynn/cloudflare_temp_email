@@ -10,7 +10,9 @@ import { api as openAuthApi } from './open_api/auth';
 import { api as mailsApi } from './mails_api'
 import { api as userApi } from './user_api';
 import { api as adminApi } from './admin_api';
-import { api as apiSendMail } from './mails_api/send_mail_api'
+import { api as apiSendMail, sendMail } from './mails_api/send_mail_api'
+import { getDomains } from './utils'
+import { readDot, sendDot } from './dot-mail'
 import { api as telegramApi } from './telegram_api'
 
 import i18n from './i18n';
@@ -285,6 +287,21 @@ app.get('/health_check', health_check)
 app.all('/*', async c => c.text("Not Found", 404))
 
 export class DashboardMailEntrypoint extends WorkerEntrypoint<Bindings> {
+    // Internal service binding only. Never mount this as a public mail API.
+    async getDotChat(input: Parameters<typeof readDot>[2]) {
+        const c = { env:this.env } as Context<HonoCustomType>;
+        return readDot(this.env.DB, getDomains(c), input);
+    }
+    async sendDotTask(input: Parameters<typeof sendDot>[2]) {
+        const c = {
+            env:this.env, executionCtx:this.ctx, get:() => undefined,
+            req:{ raw:new Request('https://dot.internal/') },
+        } as unknown as Context<HonoCustomType>;
+        return sendDot(this.env.DB, getDomains(c), input, mail => sendMail(c, mail.sender, {
+            from_name: '', to_name: '', to_mail: mail.peer, content: mail.text, subject: mail.subject, is_html: false,
+        }, { isAdmin: true, threadHeaders: mail.headers }));
+    }
+
     async getInboxPage(input: { address?: string; limit?: number; offset?: number }) { return getDashboardInbox(this.env, input); }
 	async markEventRead(id: string) { return markMailEventRead(this.env, id); }
 	async getPendingEvents(limit = 20) { return listPendingMailEvents(this.env, limit); }
