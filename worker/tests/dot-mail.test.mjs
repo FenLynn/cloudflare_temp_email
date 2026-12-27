@@ -122,6 +122,28 @@ test('feedback confirms only its own original timestamp, even with overlapping s
   assert.deepEqual((await f.read()).messages.slice(0,2).map(x=>x.replied),[true,true])
 })
 
+test('pre-tracking conversations pair a single reply without marking a later submission or rewriting storage',async t=>{
+  const f=setup(t);f.seed()
+  const {thread}=await f.send(cmd())
+  await acceptDotReply(f.DB,sender,raw('first','In-Reply-To: '+f.sent[0].headers['Message-ID']+'\r\n'),f.bucket)
+  await f.send(cmd('2',thread))
+  const old=await (await f.bucket.get(indexKey)).json()
+  for(const m of old.messages) delete m.replied
+  await f.bucket.put(indexKey,JSON.stringify(old))
+  const version=(await f.bucket.head(indexKey)).etag
+  const view=await f.read()
+  assert.deepEqual(view.recentSends.map(m=>m.confirmed),[false,true])
+  assert.deepEqual(view.messages.filter(x=>x.state==='sent').map(x=>x.replied),[true,false])
+  assert.equal((await f.bucket.head(indexKey)).etag,version)
+  await acceptDotReply(f.DB,sender,raw('next','Subject: '+f.sent[1].subject+'\r\n'),f.bucket)
+  assert.deepEqual((await f.read()).recentSends.map(m=>m.confirmed),[true,true])
+  // A legacy thread with two outstanding sends cannot be paired by order.
+  const [a,b,c]=old.messages
+  old.messages=[a,c,b].map((m,i)=>({...m,seq:i+1,created:a.created+i}))
+  await f.bucket.put(indexKey,JSON.stringify(old))
+  assert.deepEqual((await f.read()).recentSends.map(m=>m.confirmed),[false,false])
+})
+
 test('late feedback resolves an uncertain send without shifting its original window',async t=>{
   const f=setup(t);f.seed()
   let now=Date.now()

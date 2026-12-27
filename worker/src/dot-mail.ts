@@ -40,6 +40,27 @@ export async function downloadDot(db:D1Database,bucket:R2Bucket|undefined,seq:nu
     return (await bucket.get(key,{range:{offset,length:m.files[index].size}}))?.body??null;
 }
 
+// Old snapshots contain no per-send flags. Only a single outstanding send
+// followed by a Dot reply in the same thread can be paired without guessing.
+// Keep this a read-only projection; never backfill historical mail on refresh.
+function historicalReplies(messages:Letter[]) {
+    const open=new Map<string,Letter|null>();
+    const answered=new Set<number>();
+    for (const m of messages) {
+        if (m.replied!==undefined || (m.state!=='received' && (m.state!=='sent' || open.has(m.thread)))) {
+            open.set(m.thread,null);
+        } else if (m.state==='sent') {
+            open.set(m.thread,m);
+        } else {
+            const send=open.get(m.thread);
+            if (!send || send.created>m.created) continue;
+            answered.add(send.seq);
+            open.delete(m.thread);
+        }
+    }
+    return answered;
+}
+
 export async function acceptDotReply(db:D1Database,recipient:string,raw:string|ArrayBuffer,bucket?:R2Bucket) {
     if (!/^dot@/i.test(recipient)) return false;
     if (!bucket) throw Error('Dot archive storage unavailable');
@@ -76,7 +97,9 @@ export async function acceptDotReply(db:D1Database,recipient:string,raw:string|A
         // Only an actual Dot reply confirms a send. A subject alone cannot
         // distinguish multiple unanswered messages in the same conversation.
         if (parent) {
-            const candidates=data.messages.filter(x=>x.thread===m.thread && x.state!=='received' && !x.replied);
+            const history=data.messages.filter(x=>x.thread===m.thread);
+            const answered=historicalReplies(history);
+            const candidates=history.filter(x=>x.state!=='received' && !x.replied && !answered.has(x.seq));
             // A References chain may contain an older task message even when
             // the immediate reply target was rewritten by the transport.
             const match=reference ? candidates.find(x=>x.seq===reference.seq && x.mid===refs[0])
@@ -106,13 +129,15 @@ export async function readDot(db:D1Database,domains:string[],input:Query,bucket?
         const stream=await downloadDot(db,bucket,input.original);
         return stream ? {original:await new Response(stream).text()} : {error:'原邮件不可用或已过期'};
     }
+    const answered=historicalReplies(data.messages);
+    const replied=(m:Letter)=>m.replied ?? answered.has(m.seq);
     const latest=new Map<string,Letter>();
     // Reuse this catalog scan. Uploads may complete out of creation order.
     const recentSends:{at:number;confirmed:boolean}[]=[];
     for (const m of data.messages) {
         latest.set(m.thread,m);
         if (m.state==='received' || (m.state!=='sent' && !m.replied)) continue;
-        const entry={at:m.created,confirmed:!!m.replied};
+        const entry={at:m.created,confirmed:replied(m)};
         if (!recentSends.length || entry.at>=recentSends[0].at) recentSends.unshift(entry);
         else if (recentSends.length<2 || entry.at>=recentSends[1].at) recentSends[1]=entry;
         if (recentSends.length>2) recentSends.pop();
@@ -135,7 +160,7 @@ export async function readDot(db:D1Database,domains:string[],input:Query,bucket?
         const incoming=m.state==='received';
         const live=m.archive && m.expiresAt && m.expiresAt>Date.now();
         messages.push({seq:m.seq,thread:m.thread,state:m.state,created:m.created,body:await loadText(bucket,m),
-            requestId:incoming?undefined:m.nonce,replied:m.replied,resultStatus:m.resultStatus,hasOriginal:!!(incoming&&live),
+            requestId:incoming?undefined:m.nonce,replied:incoming?undefined:replied(m),resultStatus:m.resultStatus,hasOriginal:!!(incoming&&live),
             archiveBytes:live?m.bytes:undefined,files:live?m.files:undefined,expiresAt:m.expiresAt,
             fileState:live?'available':m.archive?'expired':m.cleared});
     }
@@ -181,7 +206,7 @@ export async function sendDot(db:D1Database,domains:string[],input:Command,deliv
         headers['In-Reply-To']=parent.mid;
         headers.References=parent.mid;
     }
-    const m:Letter={seq:0,nonce:input.id,thread,title,state:'pending',mid,created:Date.now()};
+    const m:Letter={seq:0,nonce:input.id,thread,title,state:'pending',mid,created:Date.now(),replied:false};
     const previous=snap.data.messages.find(x=>x.nonce===m.nonce);
     if (previous) return previous.thread===thread && await loadText(bucket,previous)===input.text
         ? {thread,state:previous.state} : {error:'消息编号已使用，请刷新'};
