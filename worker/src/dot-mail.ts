@@ -96,7 +96,17 @@ export async function readDot(db:D1Database,domains:string[],input:Query,bucket?
         return stream ? {original:await new Response(stream).text()} : {error:'原邮件不可用或已过期'};
     }
     const latest=new Map<string,Letter>();
-    for (const m of data.messages) latest.set(m.thread,m);
+    // Reuse this catalog scan. Uploads may complete out of creation order.
+    let lastSent=0, previousSent=0;
+    for (const m of data.messages) {
+        latest.set(m.thread,m);
+        if (m.state!=='sent') continue;
+        if (m.created>=lastSent) {
+            previousSent=lastSent;
+            lastSent=m.created;
+        } else if (m.created>previousSent) previousSent=m.created;
+    }
+    const recentSentAt=[lastSent,previousSent].filter(Boolean);
     const threads=Array.from(latest.values()).sort((a,b)=>b.seq-a.seq).map(({thread,title,state,created,seq,resultStatus})=>
         ({thread,title,state,created,seq,resultStatus}));
     const active=input.thread===undefined ? threads[0]?.thread||'' : latest.has(input.thread) ? input.thread : '';
@@ -118,7 +128,7 @@ export async function readDot(db:D1Database,domains:string[],input:Query,bucket?
             archiveBytes:live?m.bytes:undefined,files:live?m.files:undefined,expiresAt:m.expiresAt,
             fileState:live?'available':m.archive?'expired':m.cleared});
     }
-    return {channel:channel(pair),active,threads,messages,older:all.length>recent.length,version:etag,
+    return {channel:channel(pair),active,threads,messages,recentSentAt,older:all.length>recent.length,version:etag,
         fileAccess:true,attachmentsEnabled:true,storageEnabled:true,retentionDays:5};
 }
 

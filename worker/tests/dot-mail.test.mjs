@@ -76,6 +76,28 @@ test('only one exact outbound pair can be pinned; no user-selected SMTP destinat
   assert.equal(f.sent.length,0)
 })
 
+test('global send hint uses two latest confirmed sends, independent of replies, page and task',async t=>{
+  const f=setup(t);f.seed()
+  let now=Date.now()
+  t.mock.method(Date,'now',()=>now)
+  assert.deepEqual((await f.read()).recentSentAt,[])
+  const first=now
+  const a=await f.send(cmd())
+  now+=10000
+  const b=await f.send(cmd('2'))
+  const second=now
+  now+=10000
+  await acceptDotReply(f.DB,sender,raw('answer','In-Reply-To: '+f.sent[0].headers['Message-ID']+'\r\n'),f.bucket)
+  await f.send(cmd('3'),()=>{throw Error('unknown delivery')})
+  assert.deepEqual((await f.read({thread:a.thread})).recentSentAt,[second,first])
+  assert.deepEqual((await f.read({thread:b.thread,before:2})).recentSentAt,[second,first])
+  now+=10000
+  assert.equal((await f.send(cmd('4',a.thread))).state,'sent')
+  assert.deepEqual((await f.read({thread:''})).recentSentAt,[now,second])
+  await manageDot(f.DB,f.bucket,{action:'deleteThread',thread:a.thread,confirm:true})
+  assert.deepEqual((await f.read()).recentSentAt,[second])
+})
+
 test('parallel tasks, out-of-order replies, subject fallback, second device and continued thread',async t=>{
   const f=setup(t);f.seed()
   const a=await f.send(cmd()), b=await f.send(cmd('2'))
