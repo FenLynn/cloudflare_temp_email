@@ -4,7 +4,7 @@ import { legacyLink, migrateLegacy } from './dot-legacy.ts';
 export type Pair = { sender:string; peer:string };
 export type Letter = {
     seq:number; thread:string; state:string; title:string; created:number; mid:string; nonce:string;
-    body?:string; textKey?:string; textSize?:number; legacy?:boolean;
+    body?:string; textKey?:string; textSize?:number; legacy?:boolean; replied?:boolean;
     archive?:string; bytes?:number; count?:number; expiresAt?:number; cleared?:'expired'|'cleared';
     // Only the digest of each active download grant is retained.
     links?:{index:number;digest:string}[];

@@ -313,6 +313,8 @@ export class DashboardMailEntrypoint extends WorkerEntrypoint<Bindings> {
         return sendDotUpload(this.env.DB,domains,stream,length,base,deliver,this.env.R2,trial);
     }
     async sendDotTask(input: Parameters<typeof sendDot>[2]) {
+        // Old tabs cannot display the link disclosure or provide a trusted link base.
+        if (input.files!==undefined) return {error:'附件已改为 5 天链接，请刷新工作台后重新选择文件，未发送'};
         const {domains,deliver}=this.#dotSender();
         return sendDot(this.env.DB,domains,input,deliver,this.env.R2);
     }

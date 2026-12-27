@@ -76,7 +76,7 @@ test('only one exact outbound pair can be pinned; no user-selected SMTP destinat
   assert.equal(f.sent.length,0)
 })
 
-test('global send hint uses two latest confirmed sends, independent of replies, page and task',async t=>{
+test('global send hint uses two latest submissions, independent of page and task',async t=>{
   const f=setup(t);f.seed()
   let now=Date.now()
   t.mock.method(Date,'now',()=>now)
@@ -90,12 +90,55 @@ test('global send hint uses two latest confirmed sends, independent of replies, 
   await acceptDotReply(f.DB,sender,raw('answer','In-Reply-To: '+f.sent[0].headers['Message-ID']+'\r\n'),f.bucket)
   await f.send(cmd('3'),()=>{throw Error('unknown delivery')})
   assert.deepEqual((await f.read({thread:a.thread})).recentSentAt,[second,first])
+  assert.deepEqual((await f.read({thread:b.thread})).recentSends,[{at:second,confirmed:false},{at:first,confirmed:true}])
   assert.deepEqual((await f.read({thread:b.thread,before:2})).recentSentAt,[second,first])
   now+=10000
   assert.equal((await f.send(cmd('4',a.thread))).state,'sent')
   assert.deepEqual((await f.read({thread:''})).recentSentAt,[now,second])
   await manageDot(f.DB,f.bucket,{action:'deleteThread',thread:a.thread,confirm:true})
   assert.deepEqual((await f.read()).recentSentAt,[second])
+})
+
+test('feedback confirms only its own original timestamp, even with overlapping sends',async t=>{
+  const f=setup(t);f.seed()
+  let now=Date.now()
+  t.mock.method(Date,'now',()=>now)
+  const first=now
+  const {thread}=await f.send(cmd())
+  now+=60000
+  const second=now
+  await f.send(cmd('2',thread))
+  const reply=(tag,headers)=>acceptDotReply(f.DB,sender,raw(tag,headers),f.bucket)
+  now+=600000
+  await reply('ambiguous','Subject: Re: '+f.sent[1].subject+'\r\n')
+  assert.deepEqual((await f.read()).recentSends.map(m=>m.confirmed),[false,false])
+  await reply('old-chain','In-Reply-To: <unknown@example.net>\r\nReferences: '+f.sent[0].headers['Message-ID']+' <unknown@example.net>\r\n')
+  assert.deepEqual((await f.read()).recentSends.map(m=>m.confirmed),[false,false])
+  await reply('first','In-Reply-To: '+f.sent[0].headers['Message-ID']+'\r\n')
+  await reply('extra','In-Reply-To: '+f.sent[0].headers['Message-ID']+'\r\n')
+  assert.deepEqual((await f.read()).recentSends,[{at:second,confirmed:false},{at:first,confirmed:true}])
+  await reply('second','Subject: Re: '+f.sent[1].subject+'\r\n')
+  assert.deepEqual((await f.read()).recentSends,[{at:second,confirmed:true},{at:first,confirmed:true}])
+  assert.deepEqual((await f.read()).messages.slice(0,2).map(x=>x.replied),[true,true])
+})
+
+test('late feedback resolves an uncertain send without shifting its original window',async t=>{
+  const f=setup(t);f.seed()
+  let now=Date.now()
+  t.mock.method(Date,'now',()=>now)
+  const at=now
+  let mail
+  const outcome=await f.send(cmd(),m=>{mail=m;throw Error('lost acknowledgement')})
+  assert.equal(outcome.state,'unknown')
+  assert.deepEqual((await f.read()).recentSends,[])
+  now+=65*60000
+  const answer=raw('late','In-Reply-To: '+mail.headers['Message-ID']+'\r\n')
+  for(let i=0;i<2;i++) await acceptDotReply(f.DB,sender,answer,f.bucket)
+  const view=await f.read()
+  assert.deepEqual(view.recentSends,[{at,confirmed:true}])
+  assert.equal(view.messages.length,2)
+  assert.equal(view.messages[0].replied,true)
+  assert.equal(view.linkOnly,true)
 })
 
 test('parallel tasks, out-of-order replies, subject fallback, second device and continued thread',async t=>{
@@ -404,10 +447,18 @@ test('Dot raw transfer delivers exact bytes, isolates range links, and revokes t
   const result=await send('a',inputs)
   assert.equal(result.state,'sent',JSON.stringify(result))
   const msg=f.sent.at(-1)
-  assert.deepEqual(msg.attachments.map(a=>a.filename),['sample.pdf','last.md'])
-  assert.ok(Buffer.from(msg.attachments[0].content,'base64').equals(a))
+  assert.equal(msg.attachments,undefined)
+  const grants=msg.text.split(base).slice(1).map(line=>line.slice(0,64))
+  assert.equal(new Set(grants).size,3)
+  assert.deepEqual((await f.read()).messages[0].files.map(x=>x.linked),[true,true,true])
+  for (const [i,ticket] of grants.entries()) {
+    assert.match(ticket,/^[a-f0-9]{64}$/)
+    assert.ok(!JSON.stringify(await f.read()).includes(ticket))
+    const response=await readSharedFile(f.bucket,ticket,false)
+    assert.ok(Buffer.from(await response.arrayBuffer()).equals(inputs[i][1]))
+  }
   assert.ok(msg.text.includes(createHash('sha256').update(b).digest('hex')))
-  const grant=msg.text.split(base)[1].slice(0,64)
+  const grant=grants[1]
   assert.ok(!JSON.stringify(await f.read()).includes(grant))
   assert.ok(!Buffer.from(f.objects.get(indexKey).bytes).toString().includes(grant))
   assert.equal(await readSharedFile(f.bucket,'0'.repeat(64),false),null)

@@ -56,7 +56,8 @@ export async function acceptDotReply(db:D1Database,recipient:string,raw:string|A
         .filter((value):value is string=>!!value && messageId.test(value)).slice(0,12);
     const subject=(mail.subject||'').replace(/\s+/g,' ').trim();
     const tag=subject.match(/\[Dot-([a-f0-9]{16})\]/i)?.[1]?.toLowerCase();
-    let parent=refs.map(ref=>snap.data.messages.find(m=>m.mid===ref)).find(Boolean);
+    const reference=refs.map(ref=>snap.data.messages.find(m=>m.mid===ref)).find(Boolean);
+    let parent=reference;
     if (!parent && tag) {
         const hits=snap.data.messages.filter(m=>m.thread.startsWith(tag));
         if (new Set(hits.map(m=>m.thread)).size===1) parent=hits[0];
@@ -72,6 +73,16 @@ export async function acceptDotReply(db:D1Database,recipient:string,raw:string|A
     const added=await change(bucket,snap,data=>{
         if (data.messages.some(x=>x.nonce===nonce)) return {result:false};
         if (parent && !data.messages.some(x=>x.thread===parent.thread)) return {result:false};
+        // Only an actual Dot reply confirms a send. A subject alone cannot
+        // distinguish multiple unanswered messages in the same conversation.
+        if (parent) {
+            const candidates=data.messages.filter(x=>x.thread===m.thread && x.state!=='received' && !x.replied);
+            // A References chain may contain an older task message even when
+            // the immediate reply target was rewritten by the transport.
+            const match=reference ? candidates.find(x=>x.seq===reference.seq && x.mid===refs[0])
+                : candidates.length===1 ? candidates[0] : undefined;
+            if (match) match.replied=true;
+        }
         m.seq=data.next++;
         data.messages.push(m);
         return {result:true,write:true};
@@ -97,16 +108,16 @@ export async function readDot(db:D1Database,domains:string[],input:Query,bucket?
     }
     const latest=new Map<string,Letter>();
     // Reuse this catalog scan. Uploads may complete out of creation order.
-    let lastSent=0, previousSent=0;
+    const recentSends:{at:number;confirmed:boolean}[]=[];
     for (const m of data.messages) {
         latest.set(m.thread,m);
-        if (m.state!=='sent') continue;
-        if (m.created>=lastSent) {
-            previousSent=lastSent;
-            lastSent=m.created;
-        } else if (m.created>previousSent) previousSent=m.created;
+        if (m.state==='received' || (m.state!=='sent' && !m.replied)) continue;
+        const entry={at:m.created,confirmed:!!m.replied};
+        if (!recentSends.length || entry.at>=recentSends[0].at) recentSends.unshift(entry);
+        else if (recentSends.length<2 || entry.at>=recentSends[1].at) recentSends[1]=entry;
+        if (recentSends.length>2) recentSends.pop();
     }
-    const recentSentAt=[lastSent,previousSent].filter(Boolean);
+    const recentSentAt=recentSends.map(x=>x.at);
     const threads=Array.from(latest.values()).sort((a,b)=>b.seq-a.seq).map(({thread,title,state,created,seq,resultStatus})=>
         ({thread,title,state,created,seq,resultStatus}));
     const active=input.thread===undefined ? threads[0]?.thread||'' : latest.has(input.thread) ? input.thread : '';
@@ -124,12 +135,12 @@ export async function readDot(db:D1Database,domains:string[],input:Query,bucket?
         const incoming=m.state==='received';
         const live=m.archive && m.expiresAt && m.expiresAt>Date.now();
         messages.push({seq:m.seq,thread:m.thread,state:m.state,created:m.created,body:await loadText(bucket,m),
-            requestId:incoming?undefined:m.nonce,resultStatus:m.resultStatus,hasOriginal:!!(incoming&&live),
+            requestId:incoming?undefined:m.nonce,replied:m.replied,resultStatus:m.resultStatus,hasOriginal:!!(incoming&&live),
             archiveBytes:live?m.bytes:undefined,files:live?m.files:undefined,expiresAt:m.expiresAt,
             fileState:live?'available':m.archive?'expired':m.cleared});
     }
-    return {channel:channel(pair),active,threads,messages,recentSentAt,older:all.length>recent.length,version:etag,
-        fileAccess:true,attachmentsEnabled:true,storageEnabled:true,retentionDays:5};
+    return {channel:channel(pair),active,threads,messages,recentSentAt,recentSends,older:all.length>recent.length,version:etag,
+        fileAccess:true,attachmentsEnabled:true,linkOnly:true,storageEnabled:true,retentionDays:5};
 }
 
 export async function sendDotUpload(db:D1Database,domains:string[],stream:ReadableStream<Uint8Array>,
@@ -176,13 +187,11 @@ export async function sendDot(db:D1Database,domains:string[],input:Command,deliv
         ? {thread,state:previous.state} : {error:'消息编号已使用，请刷新'};
     if (snap.data.messages.filter(x=>x.created>m.created-60000 && x.state!=='received').length>=10)
         return {error:'发送较频繁，请稍后再试'};
-    let attachments=upload?.delivery, extra='';
+    let extra='';
     try {
         await saveText(bucket,m,input.text);
         if (transfer) {
-            const result=await archiveUpload(bucket,m,transfer.upload,transfer.base,transfer.trial);
-            attachments=result.delivery.length?result.delivery:undefined;
-            extra=result.extra;
+            extra=await archiveUpload(bucket,m,transfer.upload,transfer.base,transfer.trial);
         } else if (upload) {
             m.files=upload.files;
             await saveFile(bucket,m,upload.bytes,upload.files.length);
@@ -192,6 +201,8 @@ export async function sendDot(db:D1Database,domains:string[],input:Command,deliv
         if (keys.length) await bucket.delete(keys).catch(()=>{});
         return {error:'保存失败，未发送，请重试'};
     }
+    // Upload time is not part of the estimated 60-minute window.
+    m.created=Date.now();
     // Claim before handing the message to the provider. Never replay the send on a lost response.
     const claimed=await change(bucket,snap,data=>{
         if ((data.pair && channel(data.pair)!==input.channel) || data.messages.some(x=>x.nonce===m.nonce) ||
@@ -208,7 +219,7 @@ export async function sendDot(db:D1Database,domains:string[],input:Command,deliv
     }
     let state='unknown';
     try {
-        await deliver({sender:pair.sender,peer:pair.peer,subject,headers,text:(input.text||'请查看附件。')+extra,attachments});
+        await deliver({sender:pair.sender,peer:pair.peer,subject,headers,text:(input.text||'请查看附件。')+extra,attachments:upload?.delivery});
         state='sent';
     } catch { /* The provider may have accepted the message. Do not retry. */ }
     await change(bucket,await catalog(db,bucket),data=>{
