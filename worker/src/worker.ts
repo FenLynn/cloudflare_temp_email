@@ -12,7 +12,8 @@ import { api as userApi } from './user_api';
 import { api as adminApi } from './admin_api';
 import { api as apiSendMail, sendMail } from './mails_api/send_mail_api'
 import { getDomains } from './utils'
-import { readDot, sendDot, downloadDot } from './dot-mail'
+import { readDot, sendDot, sendDotUpload, downloadDot } from './dot-mail'
+import { readSharedFile } from './dot-transfer'
 import { manageDot } from './dot-storage'
 import { api as telegramApi } from './telegram_api'
 
@@ -304,14 +305,26 @@ export class DashboardMailEntrypoint extends WorkerEntrypoint<Bindings> {
         if (!input.files?.length) return {error:'附件不能为空'};
         return this.sendDotTask(input);
     }
+    async readDotShare(ticket:string,head:boolean) {
+        return readSharedFile(this.env.R2,ticket,head);
+    }
+    async sendDotUpload(stream:ReadableStream<Uint8Array>,length:number,base:string,trial?:string[]) {
+        const {domains,deliver}=this.#dotSender();
+        return sendDotUpload(this.env.DB,domains,stream,length,base,deliver,this.env.R2,trial);
+    }
     async sendDotTask(input: Parameters<typeof sendDot>[2]) {
+        const {domains,deliver}=this.#dotSender();
+        return sendDot(this.env.DB,domains,input,deliver,this.env.R2);
+    }
+    #dotSender() {
         const c = {
             env:this.env, executionCtx:this.ctx, get:() => undefined,
             req:{ raw:new Request('https://dot.internal/') },
         } as unknown as Context<HonoCustomType>;
-        return sendDot(this.env.DB, getDomains(c), input, mail => sendMail(c, mail.sender, {
+        const deliver:Parameters<typeof sendDot>[3]=mail=>sendMail(c, mail.sender, {
             from_name: '', to_name: '', to_mail: mail.peer, content: mail.text, subject: mail.subject, is_html: false,
-        }, { isAdmin: true, threadHeaders: mail.headers, dotFiles: mail.attachments, dotArchive: true }), this.env.R2);
+        }, { isAdmin: true, threadHeaders: mail.headers, dotFiles: mail.attachments, dotArchive: true });
+        return {domains:getDomains(c),deliver};
     }
 
     async getInboxPage(input: { address?: string; limit?: number; offset?: number }) { return getDashboardInbox(this.env, input); }

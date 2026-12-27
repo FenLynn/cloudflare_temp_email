@@ -76,6 +76,7 @@ async function sweep(bucket:R2Bucket,snap:Snapshot,found:Objects) {
 function forgetFile(m:Letter,expired:boolean) {
     if (m.archive) m.cleared=expired?'expired':'cleared';
     delete m.archive;
+    delete m.links;
     delete m.files;
     delete m.expiresAt;
     delete m.count;

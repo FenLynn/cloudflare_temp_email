@@ -38,6 +38,7 @@ function setup(t) {
       const current=objects.get(k)
       if (onlyIf?.etagMatches && current?.etag!==onlyIf.etagMatches) return null
       if (onlyIf?.etagDoesNotMatch==='*' && current) return null
+      if (v instanceof ReadableStream) v=await new Response(v).arrayBuffer()
       const bytes=typeof v==='string'?new TextEncoder().encode(v):new Uint8Array(v)
       const obj={key:k,size:bytes.length,bytes,etag:'e'+(++counter),uploaded:new Date()}
       objects.set(k,obj)
@@ -350,4 +351,54 @@ test('concurrent changes invalidate stale claims without resurrecting a deleted 
   assert.equal(next.messages.length,0)
   assert.equal(next.threads.length,1)
   assert.ok((await act(f,'deleteAll',{version:v.version})).error)
+})
+
+import {sendDotUpload} from '../src/dot-mail.ts'
+import {readSharedFile} from '../src/dot-transfer.ts'
+import {createHash} from 'node:crypto'
+
+test('Dot raw transfer delivers exact bytes, isolates range links, and revokes them with the archive', async t=>{
+  globalThis.FixedLengthStream=class extends TransformStream {constructor(){super()}}
+  t.after(()=>{delete globalThis.FixedLengthStream})
+  const f=setup(t)
+  f.seed()
+  await f.send(cmd('d'))
+  const base='https://files.example.test/share?file='
+  const send=async(id,entries,override={},pilot)=>{
+    const items=entries.map(([name,bytes])=>({name,size:bytes.length}))
+    const manifest=Buffer.from(JSON.stringify({...cmd(id),items,...override}))
+    const body=new Blob([manifest,...entries.map(e=>e[1])]).stream()
+    return sendDotUpload(f.DB,domains,body,manifest.length,base,m=>f.sent.push(m),f.bucket,pilot)
+  }
+  const a=Buffer.alloc(5000000,17), b=Buffer.alloc(11000000,18)
+  const inputs=[['sample.pdf',a],['大文件.pdf',b],['last.md',Buffer.from('note')]]
+  const bad=await send('b',inputs,{items:[{name:'bad.pdf',size:888}]})
+  assert.ok(bad.error)
+  assert.ok((await send('b',inputs,{items:[{name:'bad.pdf',size:99999999}]})).error)
+  assert.ok((await send('b',inputs,{peer:'other@example.test'})).error)
+  assert.ok((await send('b',inputs,{},['not-the-digest'])).error)
+  assert.equal(f.sent.length,1)
+  assert.equal(f.objects.size,1)
+  const result=await send('a',inputs)
+  assert.equal(result.state,'sent',JSON.stringify(result))
+  const msg=f.sent.at(-1)
+  assert.deepEqual(msg.attachments.map(a=>a.filename),['sample.pdf','last.md'])
+  assert.ok(Buffer.from(msg.attachments[0].content,'base64').equals(a))
+  assert.ok(msg.text.includes(createHash('sha256').update(b).digest('hex')))
+  const grant=msg.text.split(base)[1].slice(0,64)
+  assert.ok(!JSON.stringify(await f.read()).includes(grant))
+  assert.ok(!Buffer.from(f.objects.get(indexKey).bytes).toString().includes(grant))
+  assert.equal(await readSharedFile(f.bucket,'0'.repeat(64),false),null)
+  const lookup=()=>readSharedFile(f.bucket,grant,false)
+  assert.equal((await readSharedFile(f.bucket,grant,true)).body,null)
+  assert.ok(Buffer.from(await (await lookup()).arrayBuffer()).equals(b))
+  await send('a',inputs)
+  assert.equal(f.sent.length,2)
+  const realNow=Date.now
+  try {Date.now=()=>realNow()+retention+1; assert.equal(await lookup(),null)} finally {Date.now=realNow}
+  const del=await manageDot(f.DB,f.bucket,{action:'deleteThread',thread:result.thread,confirm:true})
+  assert.equal(del.remaining,0)
+  assert.equal(await lookup(),null)
+  assert.equal(f.objects.size,1)
+  assert.equal((await f.read()).threads.length,1)
 })

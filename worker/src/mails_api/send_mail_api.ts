@@ -237,10 +237,9 @@ export const sendMail = async (
             console.warn(`Failed to update balance for ${address}`);
         }
     }
-    // update address updated_at
-    updateAddressUpdatedAt(c, address);
-    // Only the private Dot entrypoint sets this. The task is already saved in R2.
+    // Dot tasks use R2 only. Leave the ordinary mailbox and its timestamps alone.
     if (options?.dotArchive) return;
+    updateAddressUpdatedAt(c, address);
     // save to sendbox
     try {
         const reqIp = c.req.raw.headers.get("cf-connecting-ip")

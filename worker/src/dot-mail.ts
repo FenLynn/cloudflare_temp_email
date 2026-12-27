@@ -1,4 +1,5 @@
 import PostalMime from 'postal-mime';
+import { parseUpload, archiveUpload, type Upload } from './dot-transfer.ts';
 import { prepareDotFiles, type DotFile, type DeliveryFile } from './dot-files.ts';
 import { catalog, change, indexKey, loadText, plainText, safeKey, saveFile, saveText, taskKey, uuid,
     type Letter, type Pair } from './dot-catalog.ts';
@@ -121,10 +122,24 @@ export async function readDot(db:D1Database,domains:string[],input:Query,bucket?
         fileAccess:true,attachmentsEnabled:true,storageEnabled:true,retentionDays:5};
 }
 
-export async function sendDot(db:D1Database,domains:string[],input:Command,deliver:Delivery,bucket?:R2Bucket) {
+export async function sendDotUpload(db:D1Database,domains:string[],stream:ReadableStream<Uint8Array>,
+    length:number, base:string, deliver:Delivery,bucket?:R2Bucket,trial?:string[]) {
+    const reader=stream.getReader();
+    try {
+        let upload:Upload;
+        try { upload=await parseUpload(reader,length); }
+        catch { return {error:'附件清单无效或不完整，未发送'}; }
+        return await sendDot(db,domains,upload.command,deliver,bucket,{upload,base,trial});
+    } finally {
+        await reader.cancel().catch(()=>{});
+    }
+}
+
+export async function sendDot(db:D1Database,domains:string[],input:Command,deliver:Delivery,bucket?:R2Bucket,
+    transfer?:{upload:Upload;base:string;trial?:string[]}) {
     if (!bucket) return {error:'存储暂不可用，未发送'};
     if (!taskKey.test(input.id) || (input.thread && !taskKey.test(input.thread)) || typeof input.text!=='string' ||
-        (!input.text.trim()&&!input.files?.length) || input.text.length>12000 || input.text.includes('\0'))
+        (!input.text.trim()&&!input.files?.length&&!transfer) || input.text.length>12000 || input.text.includes('\0'))
         return {error:'请检查任务内容'};
     let upload:ReturnType<typeof prepareDotFiles>|undefined;
     if (input.files!==undefined) {
@@ -137,7 +152,7 @@ export async function sendDot(db:D1Database,domains:string[],input:Command,deliv
     const parent=input.thread ? snap.data.messages.findLast(m=>m.thread===input.thread) : undefined;
     if (input.thread&&!parent) return {error:'任务不存在，请刷新'};
     const thread=parent?.thread||input.id;
-    const title=parent?.title||Array.from(input.text.trim().replace(/\s+/g,' ')||upload?.files[0].name||'附件').slice(0,40).join('');
+    const title=parent?.title||Array.from(input.text.trim().replace(/\s+/g,' ')||upload?.files[0].name||transfer?.upload.files[0].name||'附件').slice(0,40).join('');
     const subject=(parent?'Re: ':'')+'[Dot-'+thread.slice(0,16)+'] '+title.replace(/[\x00-\x1f\x7f]/g,' ');
     const mid='<dot-'+input.id+'@'+pair.sender.split('@')[1]+'>';
     const headers:Record<string,string>={'Message-ID':mid};
@@ -151,9 +166,14 @@ export async function sendDot(db:D1Database,domains:string[],input:Command,deliv
         ? {thread,state:previous.state} : {error:'消息编号已使用，请刷新'};
     if (snap.data.messages.filter(x=>x.created>m.created-60000 && x.state!=='received').length>=10)
         return {error:'发送较频繁，请稍后再试'};
+    let attachments=upload?.delivery, extra='';
     try {
         await saveText(bucket,m,input.text);
-        if (upload) {
+        if (transfer) {
+            const result=await archiveUpload(bucket,m,transfer.upload,transfer.base,transfer.trial);
+            attachments=result.delivery.length?result.delivery:undefined;
+            extra=result.extra;
+        } else if (upload) {
             m.files=upload.files;
             await saveFile(bucket,m,upload.bytes,upload.files.length);
         }
@@ -178,7 +198,7 @@ export async function sendDot(db:D1Database,domains:string[],input:Command,deliv
     }
     let state='unknown';
     try {
-        await deliver({sender:pair.sender,peer:pair.peer,subject,headers,text:input.text||'请查看附件。',attachments:upload?.delivery});
+        await deliver({sender:pair.sender,peer:pair.peer,subject,headers,text:(input.text||'请查看附件。')+extra,attachments});
         state='sent';
     } catch { /* The provider may have accepted the message. Do not retry. */ }
     await change(bucket,await catalog(db,bucket),data=>{
