@@ -89,6 +89,12 @@ export async function acceptDotReply(db:D1Database,recipient:string,raw:string|A
     await saveText(bucket,m,text || (mail.attachments.length ? '' : '邮件没有可显示的正文'));
     if (mail.attachments.length) {
         const bytes=typeof raw==='string'?new TextEncoder().encode(raw):new Uint8Array(raw);
+        // Reuse the in-memory MIME parts. No extra objects, reads or decoding on chat refresh.
+        m.files=mail.attachments.slice(0,32).map(({filename,mimeType,content})=>{
+            const name=(filename||'').replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g,'_').trim();
+            return {name:name.length>240?name.slice(0,205)+'…'+name.slice(-32):name,
+                type:(mimeType||'').slice(0,100),size:typeof content==='string'?new TextEncoder().encode(content).length:content.byteLength};
+        });
         await saveFile(bucket,m,bytes,mail.attachments.length);
     }
     const added=await change(bucket,snap,data=>{
@@ -161,7 +167,7 @@ export async function readDot(db:D1Database,domains:string[],input:Query,bucket?
         const live=m.archive && m.expiresAt && m.expiresAt>Date.now();
         messages.push({seq:m.seq,thread:m.thread,state:m.state,created:m.created,body:await loadText(bucket,m),
             requestId:incoming?undefined:m.nonce,replied:incoming?undefined:replied(m),resultStatus:m.resultStatus,hasOriginal:!!(incoming&&live),
-            archiveBytes:live?m.bytes:undefined,files:live?m.files:undefined,expiresAt:m.expiresAt,
+            archiveBytes:live?m.bytes:undefined,fileCount:live?m.count:undefined,files:live?m.files:undefined,expiresAt:m.expiresAt,
             fileState:live?'available':m.archive?'expired':m.cleared});
     }
     return {channel:channel(pair),active,threads,messages,recentSentAt,recentSends,older:all.length>recent.length,version:etag,

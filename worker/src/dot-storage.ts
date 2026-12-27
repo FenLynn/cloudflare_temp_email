@@ -140,7 +140,9 @@ async function remove(db:D1Database,bucket:R2Bucket,snap:Snapshot,cmd:Command,ex
     const checked=await objects(bucket);
     if ([...checked.keys()].some(k=>related.has(k)||inScope(k))) return incomplete;
     const freedBytes=Math.max(0,sum([...before.values()])-sum([...checked.values()]));
-    return {verified:true,remaining:0,removedMessages:deleting?rows.length:0,removedFiles,freedBytes};
+    const {files,orphans,missing}=inspect(verified,checked);
+    return {verified:true,remaining:0,removedMessages:deleting?rows.length:0,removedFiles,freedBytes,
+        remainingFiles:files,orphans,missing};
 }
 
 export async function manageDot(db:D1Database,bucket:R2Bucket|undefined,cmd:Command) {

@@ -289,6 +289,33 @@ const act=(f,action,opts={})=>manageDot(f.DB,f.bucket,{action,confirm:true,...op
 const view=f=>act(f,'storage')
 const textOf=f=>new TextDecoder().decode(f.objects.get(indexKey).bytes)
 
+test('incoming report list needs no archive reads, and cleanup also forgets names',async t=>{
+  const f=setup(t);f.seed()
+  const {thread}=await f.send(cmd())
+  const parts=['# First report','# Second report']
+  const eml=['From: '+peer,'In-Reply-To: '+f.sent[0].headers['Message-ID'],'Message-ID: <pair@example.org>',
+    'Content-Type: multipart/mixed; boundary=part','','--part','Content-Type: text/plain','','summary',
+    ...parts.flatMap(text=>['--part','Content-Type: text/markdown','Content-Disposition: attachment; filename=report.md',
+      'Content-Transfer-Encoding: base64','',Buffer.from(text).toString('base64')]),'--part--',''].join('\r\n')
+  await acceptDotReply(f.DB,sender,eml,f.bucket)
+  const get=t.mock.method(f.bucket,'get')
+  for(let i=0;i<2;i++){
+    const msg=(await f.read()).messages.at(-1)
+    assert.equal(msg.fileCount,2)
+    assert.deepEqual(msg.files,parts.map(text=>({name:'report.md',type:'text/markdown',size:Buffer.byteLength(text)})))
+  }
+  assert.equal(get.mock.calls.some(call=>call.arguments[0].includes('/file/')),false)
+  assert.equal(await downloadDot(f.DB,f.bucket,2,0),null)
+  const result=await act(f,'clearFiles',{thread,seq:2})
+  assert.equal(result.verified,true)
+  assert.equal(result.remainingFiles,0)
+  assert.equal(result.orphans,0)
+  const read=await f.read()
+  assert.ok(read.messages.at(-1).body.includes('summary'))
+  assert.ok(!JSON.stringify(read).includes('report.md'))
+  assert.ok(!(await (await f.bucket.get('dot/v2/catalog.json')).text()).includes('report.md'))
+})
+
 test('complete report survives 120h expiry; no attachment reads after deadline, no new D1 writes',async t=>{
   const f=setup(t);f.seed()
   let time=Date.now()
@@ -298,9 +325,11 @@ test('complete report survives 120h expiry; no attachment reads after deadline, 
     '# Report','a'.repeat(150000),'last paragraph','<<<END_DOT_RESULT>>>'].join('\r\n')
   const eml=['From: '+peer,'In-Reply-To: '+f.sent[0].headers['Message-ID'],'Message-ID: <report@example.org>',
     'Content-Type: multipart/mixed; boundary=part','','--part','Content-Type: text/plain; charset=utf-8','',body,
-    '--part','Content-Type: text/plain','Content-Disposition: attachment; filename=raw.txt','','data','--part--',''].join('\r\n')
+    '--part','Content-Type: text/plain','Content-Disposition: attachment; filename=raw.txt','Content-Transfer-Encoding: base64','','ZGF0YQ==','--part--',''].join('\r\n')
   await acceptDotReply(f.DB,sender,eml,f.bucket)
   const state=await f.read()
+  assert.deepEqual(state.messages.at(-1).files,[{name:'raw.txt',type:'text/plain',size:4}])
+  assert.equal(state.messages.at(-1).fileCount,1)
   assert.equal(state.threads[0].resultStatus,'completed')
   assert.ok(state.messages.at(-1).body.includes('last paragraph'))
   assert.equal((await view(f)).files,2)
@@ -312,6 +341,8 @@ test('complete report survives 120h expiry; no attachment reads after deadline, 
   assert.equal(await downloadDot(f.DB,f.bucket,1,0),null)
   await expireDotFiles(f.DB,f.bucket)
   assert.equal((await view(f)).files,0)
+  assert.equal((await f.read()).messages[1].files,undefined)
+  assert.equal((await f.read()).messages[1].fileCount,undefined)
   assert.equal((await f.read()).messages[1].fileState,'expired')
   assert.equal((await f.read()).messages[1].body,state.messages[1].body)
   assert.equal((await act(f,'deleteThread',{thread})).verified,true)
@@ -331,7 +362,12 @@ test('deleting a conversation purges files, message IDs, text and indexes only w
   assert.equal(before.orphans,0)
   assert.equal(before.bytes,[...f.objects.values()].reduce((n,o)=>n+o.size,0))
   assert.ok((await manageDot(f.DB,f.bucket,{action:'deleteThread',thread})).error)
-  assert.equal((await act(f,'clearFiles',{thread,seq:1})).removedFiles,1)
+  const cleared=await act(f,'clearFiles',{thread,seq:1})
+  assert.equal(cleared.removedFiles,1)
+  const after=await view(f)
+  assert.equal(cleared.remainingFiles,after.files)
+  assert.equal(cleared.orphans,after.orphans)
+  assert.equal(cleared.missing,after.missing)
   assert.equal((await f.read({thread})).messages[0].fileState,'cleared')
   assert.equal((await view(f)).files,2)
   assert.ok((await act(f,'deleteAll',{version:before.version})).error)
