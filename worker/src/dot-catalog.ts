@@ -1,11 +1,15 @@
 import PostalMime, { type Email } from 'postal-mime';
 import { legacyLink, migrateLegacy } from './dot-legacy.ts';
+import { nextWake } from './dot-window.ts';
 
 export type Pair = { sender:string; peer:string };
 export type Letter = {
     seq:number; thread:string; state:string; title:string; created:number; mid:string; nonce:string;
     body?:string; textKey?:string; textSize?:number; legacy?:boolean; replied?:boolean;
     archive?:string; bytes?:number; count?:number; expiresAt?:number; cleared?:'expired'|'cleared';
+    staged?:{base:string;hashes:string[]};
+    queuedAt?:number; forced?:boolean;
+    providerId?:string; checkAt?:number;
     // Only the digest of each active download grant is retained.
     links?:{index:number;digest:string}[];
     files?:{name:string;size:number;type:string;linked?:boolean}[]; resultStatus?:string;
@@ -70,7 +74,9 @@ export async function commit(bucket:R2Bucket,snap:Snapshot) {
     const onlyIf = snap.etag ? {etagMatches:snap.etag} : {etagDoesNotMatch:'*'};
     for (let i=0;;i++) {
         try {
-            return await bucket.put(indexKey,JSON.stringify(snap.data),{onlyIf});
+            const due=nextWake(snap.data);
+            return await bucket.put(indexKey,JSON.stringify(snap.data),{onlyIf,
+                customMetadata:due ? {due:String(due)} : {}});
         } catch (err) {
             if (i>=2 || !/429|rate.?limit|too many requests/i.test(String(err))) throw err;
             await new Promise(resolve=>setTimeout(resolve,1050));

@@ -10,9 +10,9 @@ import { api as openAuthApi } from './open_api/auth';
 import { api as mailsApi } from './mails_api'
 import { api as userApi } from './user_api';
 import { api as adminApi } from './admin_api';
-import { api as apiSendMail, sendMail } from './mails_api/send_mail_api'
+import { api as apiSendMail, sendMail, dotDeliveryEvent } from './mails_api/send_mail_api'
 import { getDomains } from './utils'
-import { readDot, sendDot, sendDotUpload, downloadDot } from './dot-mail'
+import { readDot, sendDot, sendDotUpload, downloadDot, controlDotQueue, runDueDot } from './dot-mail'
 import { readSharedFile } from './dot-transfer'
 import { manageDot } from './dot-storage'
 import { api as telegramApi } from './telegram_api'
@@ -288,6 +288,27 @@ app.get('/', health_check)
 app.get('/health_check', health_check)
 app.all('/*', async c => c.text("Not Found", 404))
 
+function dotSender(env:Bindings,executionCtx:ExecutionContext) {
+    const c = {env,executionCtx,get:()=>undefined,req:{raw:new Request('https://dot.internal/')}} as unknown as Context<HonoCustomType>;
+    const deliver:Parameters<typeof sendDot>[3]=async mail=>{
+        let id:string|undefined;
+        await sendMail(c, mail.sender, {
+            from_name:'', to_name:'', to_mail:mail.peer, content:mail.text, subject:mail.subject, is_html:false,
+        }, {isAdmin:true,threadHeaders:mail.headers,dotFiles:mail.attachments,dotArchive:true,dotAccepted:value=>{id=value}});
+        return id;
+    };
+    return {domains:getDomains(c),deliver};
+}
+
+// Cron can only ask to check the clock. No access to the inbox or force-send.
+export class DotQueueEntrypoint extends WorkerEntrypoint<Bindings> {
+    async runDueDot() {
+        if (!this.env.R2) return;
+        const {domains,deliver}=dotSender(this.env,this.ctx);
+        await runDueDot(this.env.R2,domains,deliver,(sender,id)=>dotDeliveryEvent(this.env,sender,id));
+    }
+}
+
 export class DashboardMailEntrypoint extends WorkerEntrypoint<Bindings> {
     // Internal service binding only. Never mount this as a public mail API.
     async getDotChat(input: Parameters<typeof readDot>[2]) {
@@ -309,24 +330,19 @@ export class DashboardMailEntrypoint extends WorkerEntrypoint<Bindings> {
         return readSharedFile(this.env.R2,ticket,head);
     }
     async sendDotUpload(stream:ReadableStream<Uint8Array>,length:number,base:string,trial?:string[]) {
-        const {domains,deliver}=this.#dotSender();
+        const {domains,deliver}=dotSender(this.env,this.ctx);
         return sendDotUpload(this.env.DB,domains,stream,length,base,deliver,this.env.R2,trial);
     }
     async sendDotTask(input: Parameters<typeof sendDot>[2]) {
         // Old tabs cannot display the link disclosure or provide a trusted link base.
         if (input.files!==undefined) return {error:'附件已改为 5 天链接，请刷新工作台后重新选择文件，未发送'};
-        const {domains,deliver}=this.#dotSender();
+        const {domains,deliver}=dotSender(this.env,this.ctx);
         return sendDot(this.env.DB,domains,input,deliver,this.env.R2);
     }
-    #dotSender() {
-        const c = {
-            env:this.env, executionCtx:this.ctx, get:() => undefined,
-            req:{ raw:new Request('https://dot.internal/') },
-        } as unknown as Context<HonoCustomType>;
-        const deliver:Parameters<typeof sendDot>[3]=mail=>sendMail(c, mail.sender, {
-            from_name: '', to_name: '', to_mail: mail.peer, content: mail.text, subject: mail.subject, is_html: false,
-        }, { isAdmin: true, threadHeaders: mail.headers, dotFiles: mail.attachments, dotArchive: true });
-        return {domains:getDomains(c),deliver};
+    async controlDotQueue(input:Parameters<typeof controlDotQueue>[3]) {
+        if (!this.env.R2) return {error:'存储不可用'};
+        const {domains,deliver}=dotSender(this.env,this.ctx);
+        return controlDotQueue(this.env.R2,domains,deliver,input);
     }
 
     async getInboxPage(input: { address?: string; limit?: number; offset?: number }) { return getDashboardInbox(this.env, input); }

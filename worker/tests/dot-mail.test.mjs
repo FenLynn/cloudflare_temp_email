@@ -34,13 +34,13 @@ function setup(t) {
   const objects=new Map()
   let counter=0
   const bucket={
-    async put(k,v,{onlyIf}={}){
+    async put(k,v,{onlyIf,customMetadata}={}){
       const current=objects.get(k)
       if (onlyIf?.etagMatches && current?.etag!==onlyIf.etagMatches) return null
       if (onlyIf?.etagDoesNotMatch==='*' && current) return null
       if (v instanceof ReadableStream) v=await new Response(v).arrayBuffer()
       const bytes=typeof v==='string'?new TextEncoder().encode(v):new Uint8Array(v)
-      const obj={key:k,size:bytes.length,bytes,etag:'e'+(++counter),uploaded:new Date()}
+      const obj={key:k,size:bytes.length,bytes,etag:'e'+(++counter),uploaded:new Date(),customMetadata}
       objects.set(k,obj)
       return obj
     },
@@ -60,7 +60,10 @@ function setup(t) {
   }
   const send = (input,deliver=m=>sent.push(m)) => sendDot(DB,domains,input,deliver,bucket)
   const read = (input={}) => readDot(DB,domains,input,bucket)
-  return {db,DB,seed,sent,send,read,bucket,objects}
+  const force=(input,deliver=m=>sent.push(m))=>controlDotQueue(bucket,domains,deliver,
+    {action:'force',id:input.id,thread:input.thread||input.id})
+  const tick=(deliver=m=>sent.push(m),check)=>runDueDot(bucket,domains,deliver,check)
+  return {db,DB,seed,sent,send,read,bucket,objects,force,tick}
 }
 
 test('only one exact outbound pair can be pinned; no user-selected SMTP destination', async t=>{
@@ -88,12 +91,14 @@ test('global send hint uses two latest submissions, independent of page and task
   const second=now
   now+=10000
   await acceptDotReply(f.DB,sender,raw('answer','In-Reply-To: '+f.sent[0].headers['Message-ID']+'\r\n'),f.bucket)
-  await f.send(cmd('3'),()=>{throw Error('unknown delivery')})
+  await f.send(cmd('3'))
+  await f.force(cmd('3'),()=>{throw Error('unknown delivery')})
   assert.deepEqual((await f.read({thread:a.thread})).recentSentAt,[second,first])
   assert.deepEqual((await f.read({thread:b.thread})).recentSends,[{at:second,confirmed:false},{at:first,confirmed:true}])
   assert.deepEqual((await f.read({thread:b.thread,before:2})).recentSentAt,[second,first])
   now+=10000
-  assert.equal((await f.send(cmd('4',a.thread))).state,'sent')
+  assert.equal((await f.send(cmd('4',a.thread))).state,'queued')
+  assert.equal((await f.force(cmd('4',a.thread))).state,'sent')
   assert.deepEqual((await f.read({thread:''})).recentSentAt,[now,second])
   await manageDot(f.DB,f.bucket,{action:'deleteThread',thread:a.thread,confirm:true})
   assert.deepEqual((await f.read()).recentSentAt,[second])
@@ -136,6 +141,7 @@ test('thread pending counts include off-page sends and track out-of-order replie
   const second=now
   await f.send(cmd('2',thread))
   const other=await f.send(cmd('3'))
+  await f.force(cmd('3'))
   const counts=async(id=thread)=>{
     const page=await f.read({thread:other.thread,before:1})
     assert.deepEqual(page.messages,[])
@@ -147,7 +153,8 @@ test('thread pending counts include off-page sends and track out-of-order replie
   await reply(f.sent[1])
   assert.deepEqual(await counts(),[1,first,0])
   let uncertain, during
-  await f.send(cmd('4',thread),async mail=>{
+  await f.send(cmd('4',thread))
+  await f.force(cmd('4',thread),async mail=>{
     uncertain=mail
     during=await counts()
     throw Error('ack lost')
@@ -223,6 +230,7 @@ test('parallel tasks, out-of-order replies, subject fallback, second device and 
   assert.ok((await f.read({original:other.messages[0].seq})).error)
   f.seed('another@dotmail.com')
   await f.send(cmd('3',b.thread))
+  await f.force(cmd('3',b.thread))
   assert.equal(f.sent[2].peer,peer)
   assert.equal(f.sent[2].headers['In-Reply-To'],'<b@example.org>')
   assert.equal(f.sent[2].headers.References,'<b@example.org>')
@@ -395,8 +403,10 @@ test('complete report survives 120h expiry; no attachment reads after deadline, 
 
 test('deleting a conversation purges files, message IDs, text and indexes only within its scope',async t=>{
   const f=setup(t);f.seed()
+  const {at}=clock(t)
   const {thread}=await f.send({...cmd(),text:'marker-a',files:[file]})
   const b=await f.send({...cmd('2'),text:'must stay',files:[file]})
+  at(62) // This fixture covers three already-sent legacy inline archives.
   await f.send({...cmd('3',thread),text:'long'.repeat(2000),files:[file]})
   const before=await view(f)
   assert.equal(before.messages,3)
@@ -518,9 +528,158 @@ test('concurrent changes invalidate stale claims without resurrecting a deleted 
   assert.ok((await act(f,'deleteAll',{version:v.version})).error)
 })
 
-import {sendDotUpload} from '../src/dot-mail.ts'
+import {sendDotUpload,controlDotQueue,runDueDot} from '../src/dot-mail.ts'
 import {readSharedFile} from '../src/dot-transfer.ts'
 import {createHash} from 'node:crypto'
+
+const min=60000
+function clock(t) {
+  const start=Date.UTC(2026,10,12,10)
+  let now=start
+  t.mock.method(Date,'now',()=>now)
+  return {start,at:n=>{now=start+n*min}}
+}
+
+test('idle cron is one head only; global FIFO survives a closed client and respects actual send times',async t=>{
+  const f=setup(t);f.seed()
+  const {start,at}=clock(t)
+  const a=await f.send(cmd())
+  at(20);await f.send(cmd('2'))
+  at(25);const c=await f.send(cmd('3',a.thread))
+  at(30);const d=await f.send(cmd('4'))
+  assert.equal(c.state,'queued')
+  assert.equal(c.due,start+61*min)
+  assert.equal(d.due,start+81*min)
+  assert.equal((await f.read()).queueCount,2)
+  assert.equal((await f.send(cmd('4'))).state,'queued')
+  assert.equal(f.sent.length,2)
+  const head=t.mock.method(f.bucket,'head')
+  const get=t.mock.method(f.bucket,'get')
+  const put=t.mock.method(f.bucket,'put')
+  at(60);await f.tick()
+  assert.equal(head.mock.callCount(),1)
+  assert.equal(get.mock.callCount()+put.mock.callCount(),0)
+  at(61);await Promise.all([f.tick(),f.tick()])
+  assert.equal(f.sent.length,3)
+  assert.equal(f.sent[2].text,'hello 3')
+  assert.equal(f.sent[2].headers['In-Reply-To'],f.sent[0].headers['Message-ID'])
+  at(80);await f.tick();assert.equal(f.sent.length,3)
+  at(81);await f.tick();assert.equal(f.sent.length,4)
+  assert.equal((await f.read()).queueCount,0)
+  assert.equal((await f.read()).recentSentAt[0],Date.now())
+})
+
+test('force bypasses one item, leaves FIFO in place, no resend on concurrent tick or lost acknowledgement',async t=>{
+  const f=setup(t);f.seed()
+  const {at}=clock(t)
+  await Promise.all(['1','2','3','4'].map(id=>f.send(cmd(id))))
+  assert.equal(f.sent.length,2)
+  const rows=(await f.read()).threads.filter(x=>x.state==='queued')
+  const newer=cmd(rows[0].thread[0]),older=cmd(rows[1].thread[0])
+  at(30)
+  await Promise.all([f.force(newer),f.force(newer)])
+  assert.equal(f.sent.length,3)
+  assert.equal(f.sent.at(-1).text,newer.text)
+  assert.equal((await f.read()).queueCount,1)
+  at(61)
+  let n=0
+  const uncertain=async()=>{n++;throw Error('timeout')}
+  await Promise.all([f.force(older,uncertain),f.tick(uncertain)])
+  at(160);await f.tick(uncertain)
+  assert.equal(n,1)
+  assert.ok((await f.force(older)).error)
+  assert.equal((await f.read({thread:older.id})).messages[0].state,'unknown')
+})
+
+test('only explicit provider failure releases capacity; a reply never acknowledges a queued message',async t=>{
+  const f=setup(t);f.seed()
+  const {at}=clock(t)
+  const a=await f.send(cmd(),async mail=>{f.sent.push(mail);return 'id1'})
+  await f.send(cmd('2'))
+  await f.send(cmd('3',a.thread))
+  at(2);await f.tick(undefined,async()=> 'sent')
+  assert.equal(f.sent.length,2)
+  at(15);await f.tick(undefined,async()=> 'bounced')
+  assert.equal(f.sent.length,3)
+  assert.equal((await f.read({thread:a.thread})).messages[0].state,'bounced')
+  const queued=await f.send(cmd('4',a.thread))
+  assert.equal(queued.state,'queued')
+  await acceptDotReply(f.DB,sender,raw('reply','Subject: '+f.sent[2].subject+'\r\n'),f.bucket)
+  const page=await f.read()
+  assert.equal(page.messages[1].replied,true)
+  assert.equal(page.messages[2].replied,false)
+  assert.equal(page.threads[0].queuedCount,1)
+})
+
+test('staged attachments stay private until dispatch, new five-day lease, cleanup prevents dispatch',async t=>{
+  globalThis.FixedLengthStream=class extends TransformStream {constructor(){super()}}
+  t.after(()=>{delete globalThis.FixedLengthStream})
+  const f=setup(t);f.seed()
+  const {at}=clock(t)
+  await f.send(cmd());await f.send(cmd('2'))
+  const base='https://files.example.test/share?file='
+  async function stage(id){
+    const manifest=Buffer.from(JSON.stringify({...cmd(id),text:'a'.repeat(5000),items:[{name:'a.md',size:4}]}))
+    const data=new Blob([manifest,'file']).stream()
+    const res=await sendDotUpload(f.DB,domains,data,manifest.length,base,m=>f.sent.push(m),f.bucket)
+    assert.equal(res.state,'queued')
+    return res.thread
+  }
+  const a=await stage('a'), b=await stage('b'), c=await stage('c'), d=await stage('d')
+  const stored=(await (await f.bucket.get(indexKey)).json()).messages[2]
+  assert.equal(stored.links,undefined)
+  assert.equal(stored.expiresAt,undefined)
+  assert.equal((await view(f)).orphans,0)
+  const before=f.objects.size
+  const cancel=()=>controlDotQueue(f.bucket,domains,()=>assert.fail(),{action:'cancel',id:b,thread:b})
+  assert.equal((await cancel()).state,'cancelled')
+  assert.equal(f.objects.size,before-2)
+  assert.ok((await cancel()).error)
+  assert.ok((await act(f,'deleteThread',{thread:c})).verified)
+  assert.ok((await act(f,'clearFiles',{thread:d})).verified)
+  at(78);await f.tick()
+  const link=f.sent.at(-1).text.split(base)[1]
+  assert.equal((await (await readSharedFile(f.bucket,link,false)).text()),'file')
+  assert.equal((await f.read({thread:a})).messages[0].expiresAt,Date.now()+retention)
+  at(200);await f.tick()
+  assert.equal(f.sent.length,3)
+  assert.equal((await f.read()).queueCount,0)
+  assert.equal((await view(f)).orphans,0)
+})
+
+test('unreadable feedback, missing payload and a concurrent cancellation cannot cause a second or incomplete send',async t=>{
+  const f=setup(t);f.seed()
+  const {at}=clock(t)
+  await f.send(cmd(),async mail=>{f.sent.push(mail);return 'unreadable'})
+  await f.send(cmd('2'))
+  await f.send({...cmd('3'),text:'long'.repeat(2000)})
+  await f.send({...cmd('4'),text:'text'.repeat(2000)})
+  at(3)
+  let checks=0
+  await f.tick(undefined,async()=>{checks++;throw Error('no read permission')})
+  at(30);await f.tick(undefined,async()=>{checks++})
+  assert.equal(checks,1)
+  assert.equal(f.sent.length,2)
+  const stored=(await (await f.bucket.get(indexKey)).json()).messages
+  await f.bucket.delete(stored[2].textKey)
+  at(62);await f.tick()
+  assert.equal((await f.read({thread:cmd('3').id})).messages[0].state,'incomplete')
+  const realGet=f.bucket.get
+  let cancelled=false
+  f.bucket.get=async(k,...args)=>{
+    const obj=await realGet(k,...args)
+    if(k===stored[3].textKey && !cancelled){
+      cancelled=true
+      const id=cmd('4').id
+      await controlDotQueue(f.bucket,domains,()=>assert.fail(),{action:'cancel',id,thread:id})
+    }
+    return obj
+  }
+  await f.tick()
+  assert.equal(cancelled,true)
+  assert.equal(f.sent.length,2)
+  assert.equal((await f.read()).queueCount,0)
+})
 
 test('Dot raw transfer delivers exact bytes, isolates range links, and revokes them with the archive', async t=>{
   globalThis.FixedLengthStream=class extends TransformStream {constructor(){super()}}

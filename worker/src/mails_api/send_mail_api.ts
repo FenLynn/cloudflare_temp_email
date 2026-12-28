@@ -75,7 +75,7 @@ const sendMailByResend = async (
         from_name: string, to_mail: string, to_name: string,
         subject: string, content: string, is_html: boolean
     },
-    headers?: Record<string, string>, dotFiles?: DeliveryFile[]
+    headers?: Record<string, string>, dotFiles?: DeliveryFile[], onAccepted?:(id:string)=>void
 ): Promise<void> => {
     const mailDomain = address.split("@")[1];
     const token = c.env[
@@ -97,7 +97,21 @@ const sendMailByResend = async (
     if (error) {
         throw new Error(`Resend error: ${error.name} ${error.message}`);
     }
-    console.log(`Resend success: ${JSON.stringify(data)}`);
+    if (onAccepted && data?.id) onAccepted(data.id);
+    else console.log(`Resend success: ${JSON.stringify(data)}`);
+}
+
+// Use the existing sender credential, never relay any message content or API errors.
+export async function dotDeliveryEvent(env:Bindings,sender:string,id:string) {
+    const key='RESEND_TOKEN_'+sender.split('@')[1].replace(/\./g,'_').toUpperCase();
+    const token=env[key] || env.RESEND_TOKEN;
+    if (!token || !/^[\da-f-]{36}$/i.test(id)) return '';
+    const res=await fetch('https://api.resend.com/emails/'+id,{
+        headers:{Authorization:'Bearer '+token},redirect:'manual',signal:AbortSignal.timeout(4500)
+    });
+    if (!res.ok) return '';
+    const data=await res.json<{id:string;last_event:string}>();
+    return data.id===id ? data.last_event : '';
 }
 
 const sendMailBySmtp = async (
@@ -140,6 +154,7 @@ export const sendMail = async (
         threadHeaders?: Record<string, string>
         dotFiles?: DeliveryFile[]
         dotArchive?: boolean
+        dotAccepted?: (id:string)=>void
     }
 ): Promise<void> => {
     const msgs = i18n.getMessagesbyContext(c);
@@ -212,7 +227,7 @@ export const sendMail = async (
     }
     // send by resend
     else if (resendEnabled) {
-        await sendMailByResend(c, address, reqJson, options?.threadHeaders, options?.dotFiles);
+        await sendMailByResend(c, address, reqJson, options?.threadHeaders, options?.dotFiles, options?.dotAccepted);
     }
     else if (smtpConfig) {
         await sendMailBySmtp(c, address, reqJson, smtpConfig, options?.threadHeaders, options?.dotFiles);

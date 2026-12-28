@@ -74,6 +74,7 @@ async function sweep(bucket:R2Bucket,snap:Snapshot,found:Objects) {
 }
 
 function forgetFile(m:Letter,expired:boolean) {
+    delete m.staged;
     if (m.archive) m.cleared=expired?'expired':'cleared';
     delete m.archive;
     delete m.links;
@@ -115,6 +116,19 @@ async function remove(db:D1Database,bucket:R2Bucket,snap:Snapshot,cmd:Command,ex
     const legacy=rows.filter(m=>m.legacy);
     if (!deleting && rows.some(m=>m.archive && m.textKey && before.get(m.textKey)?.size!==m.textSize))
         return {error:'未找到完整的报告正文，已保留原邮件供恢复，请先核对存储'};
+    // Fence the sender before deleting the files it depends on. If a claim
+    // won the race, leave every object intact and require a fresh snapshot.
+    const stop=rows.filter(m=>m.state==='queued' && (deleting || m.archive));
+    if (stop.length) {
+        for (const m of stop) {
+            m.state='cancelled';
+            delete m.staged;
+            if (m.archive) m.expiresAt=Date.now();
+        }
+        const saved=await commit(bucket,snap);
+        if (!saved) return changed;
+        snap.etag=saved.etag;
+    }
     if (legacy.length || cmd.action==='deleteAll') {
         const result=cmd.action==='deleteAll' ? await clearAllLegacy(db)
             : deleting ? await clearLegacy(db,cmd.thread!,'delete')

@@ -40,15 +40,14 @@ export async function archiveUpload(bucket:R2Bucket,m:Letter,u:Upload,base:strin
     m.archive=byThread(m.thread)+'file/'+uuid();
     m.files=u.files;
     m.count=u.files.length;
-    m.expiresAt=m.created+retention;
     m.bytes=u.total;
-    const lines:string[]=[];
+    const hashes:string[]=[];
     const stream=new FixedLengthStream(u.total);
     const writer=stream.writable.getWriter();
     const stored=bucket.put(m.archive,stream.readable);
     const pump=async()=>{
         let chunk=u.first;
-        for (const [index,file] of u.files.entries()) {
+        for (const file of u.files) {
             const hash=createHash('sha256');
             for (let pos=0;pos<file.size;) {
                 if (!chunk.length) {
@@ -64,9 +63,7 @@ export async function archiveUpload(bucket:R2Bucket,m:Letter,u:Upload,base:strin
             }
             const sha=hash.digest('hex');
             if (trial && (u.files.length!==1 || !trial.includes(sha))) throw Error('Unexpected trial PDF');
-            const ticket=randomBytes(32).toString('hex');
-            (m.links??=[]).push({index,digest:digest(ticket)});
-            lines.push(JSON.stringify(file.name)+' ('+file.size+' bytes)\nSHA-256: '+sha+'\n'+base+ticket);
+            hashes.push(sha);
         }
         if (chunk.length || !(await u.reader.read()).done) throw Error('Unexpected extra data');
         await writer.close();
@@ -79,6 +76,22 @@ export async function archiveUpload(bucket:R2Bucket,m:Letter,u:Upload,base:strin
         await stored.catch(()=>{});
         throw e;
     }
+    m.staged={base,hashes};
+}
+
+// Called inside the winning R2 claim. Queued uploads have no public capability.
+export function activateLinks(m:Letter) {
+    if (!m.staged) return '';
+    const {base,hashes}=m.staged;
+    if (!m.archive || !m.files?.length || m.files.length!==hashes.length) throw Error('Incomplete archive');
+    m.expiresAt=m.created+retention;
+    m.links=[];
+    const lines=m.files.map((file,index)=>{
+        const ticket=randomBytes(32).toString('hex');
+        m.links!.push({index,digest:digest(ticket)});
+        return JSON.stringify(file.name)+' ('+file.size+' bytes)\nSHA-256: '+hashes[index]+'\n'+base+ticket;
+    });
+    delete m.staged;
     const extra=lines.length ? '\n\n临时附件，截止 '+new Date(m.expiresAt).toISOString()+
         '。请直接下载并核对字节数及 SHA-256，无法获取时说明原因。不要回显、转发链接或交给搜索引擎。\n'+lines.join('\n\n') : '';
     return extra;
