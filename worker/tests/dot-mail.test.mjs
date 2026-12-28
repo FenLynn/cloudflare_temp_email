@@ -116,10 +116,49 @@ test('feedback confirms only its own original timestamp, even with overlapping s
   assert.deepEqual((await f.read()).recentSends.map(m=>m.confirmed),[false,false])
   await reply('first','In-Reply-To: '+f.sent[0].headers['Message-ID']+'\r\n')
   await reply('extra','In-Reply-To: '+f.sent[0].headers['Message-ID']+'\r\n')
-  assert.deepEqual((await f.read()).recentSends,[{at:second,confirmed:false},{at:first,confirmed:true}])
+  const partial=await f.read()
+  assert.deepEqual(partial.recentSends,[{at:second,confirmed:false},{at:first,confirmed:true}])
+  assert.equal(partial.threads[0].state,'received')
+  assert.equal(partial.threads[0].pendingCount,1)
+  assert.equal(partial.threads[0].pendingSinceLatest,second)
   await reply('second','Subject: Re: '+f.sent[1].subject+'\r\n')
   assert.deepEqual((await f.read()).recentSends,[{at:second,confirmed:true},{at:first,confirmed:true}])
   assert.deepEqual((await f.read()).messages.slice(0,2).map(x=>x.replied),[true,true])
+})
+
+test('thread pending counts include off-page sends and track out-of-order replies separately from uncertain sends',async t=>{
+  const f=setup(t);f.seed()
+  let now=Date.now()
+  t.mock.method(Date,'now',()=>now)
+  const first=now
+  const {thread}=await f.send(cmd())
+  now+=60000
+  const second=now
+  await f.send(cmd('2',thread))
+  const other=await f.send(cmd('3'))
+  const counts=async(id=thread)=>{
+    const page=await f.read({thread:other.thread,before:1})
+    assert.deepEqual(page.messages,[])
+    const task=page.threads.find(x=>x.thread===id)
+    return [task.pendingCount,task.pendingSinceLatest,task.unresolvedCount]
+  }
+  assert.deepEqual(await counts(),[2,second,0])
+  const reply=mail=>acceptDotReply(f.DB,sender,raw(mail.text.replaceAll(' ',''),'In-Reply-To: '+mail.headers['Message-ID']+'\r\n'),f.bucket)
+  await reply(f.sent[1])
+  assert.deepEqual(await counts(),[1,first,0])
+  let uncertain, during
+  await f.send(cmd('4',thread),async mail=>{
+    uncertain=mail
+    during=await counts()
+    throw Error('ack lost')
+  })
+  assert.deepEqual(during,[1,first,1])
+  assert.deepEqual(await counts(),[1,first,1])
+  await reply(uncertain)
+  assert.deepEqual(await counts(),[1,first,0])
+  await reply(f.sent[0])
+  assert.deepEqual(await counts(),[0,0,0])
+  assert.deepEqual(await counts(other.thread),[1,second,0])
 })
 
 test('pre-tracking conversations pair a single reply without marking a later submission or rewriting storage',async t=>{
@@ -134,6 +173,8 @@ test('pre-tracking conversations pair a single reply without marking a later sub
   const view=await f.read()
   assert.deepEqual(view.recentSends.map(m=>m.confirmed),[false,true])
   assert.deepEqual(view.messages.filter(x=>x.state==='sent').map(x=>x.replied),[true,false])
+  assert.equal(view.threads[0].pendingCount,1)
+  assert.equal(view.threads[0].pendingSinceLatest,old.messages[2].created)
   assert.equal((await f.bucket.head(indexKey)).etag,version)
   await acceptDotReply(f.DB,sender,raw('next','Subject: '+f.sent[1].subject+'\r\n'),f.bucket)
   assert.deepEqual((await f.read()).recentSends.map(m=>m.confirmed),[true,true])
@@ -142,6 +183,7 @@ test('pre-tracking conversations pair a single reply without marking a later sub
   old.messages=[a,c,b].map((m,i)=>({...m,seq:i+1,created:a.created+i}))
   await f.bucket.put(indexKey,JSON.stringify(old))
   assert.deepEqual((await f.read()).recentSends.map(m=>m.confirmed),[false,false])
+  assert.equal((await f.read()).threads[0].pendingCount,2)
 })
 
 test('late feedback resolves an uncertain send without shifting its original window',async t=>{

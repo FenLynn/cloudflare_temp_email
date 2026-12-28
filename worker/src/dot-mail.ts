@@ -137,20 +137,31 @@ export async function readDot(db:D1Database,domains:string[],input:Query,bucket?
     }
     const answered=historicalReplies(data.messages);
     const replied=(m:Letter)=>m.replied ?? answered.has(m.seq);
-    const latest=new Map<string,Letter>();
+    const latest=new Map<string,{last:Letter;pendingCount:number;pendingSinceLatest:number;unresolvedCount:number}>();
     // Reuse this catalog scan. Uploads may complete out of creation order.
     const recentSends:{at:number;confirmed:boolean}[]=[];
     for (const m of data.messages) {
-        latest.set(m.thread,m);
-        if (m.state==='received' || (m.state!=='sent' && !m.replied)) continue;
-        const entry={at:m.created,confirmed:replied(m)};
+        // Summarize the whole thread, even when the last reply answers an earlier send.
+        const task=latest.get(m.thread) ?? {last:m,pendingCount:0,pendingSinceLatest:0,unresolvedCount:0};
+        task.last=m;
+        latest.set(m.thread,task);
+        if (m.state==='received') continue;
+        const confirmed=replied(m);
+        if (!confirmed && m.state==='sent') {
+            task.pendingCount++;
+            task.pendingSinceLatest=Math.max(task.pendingSinceLatest,m.created);
+        } else if (!confirmed && (m.state==='pending' || m.state==='unknown')) {
+            task.unresolvedCount++;
+        }
+        if (m.state!=='sent' && !confirmed) continue;
+        const entry={at:m.created,confirmed};
         if (!recentSends.length || entry.at>=recentSends[0].at) recentSends.unshift(entry);
         else if (recentSends.length<2 || entry.at>=recentSends[1].at) recentSends[1]=entry;
         if (recentSends.length>2) recentSends.pop();
     }
     const recentSentAt=recentSends.map(x=>x.at);
-    const threads=Array.from(latest.values()).sort((a,b)=>b.seq-a.seq).map(({thread,title,state,created,seq,resultStatus})=>
-        ({thread,title,state,created,seq,resultStatus}));
+    const threads=Array.from(latest.values(),({last:{thread,title,state,created,seq,resultStatus},...counts})=>
+        ({thread,title,state,created,seq,resultStatus,...counts})).sort((a,b)=>b.seq-a.seq);
     const active=input.thread===undefined ? threads[0]?.thread||'' : latest.has(input.thread) ? input.thread : '';
     const all=data.messages.filter(m=>m.thread===active && (!input.before || m.seq<input.before));
     // Keep large reports intact; use the existing "earlier" cursor for the next batch.
