@@ -158,30 +158,7 @@ export const getMailNotifications = async (
     };
 };
 
-export const getMailNotificationStatus = async (
-    env: Pick<Bindings, "DB">,
-    requestedSeenId: unknown = 0
-) => {
-    const parsedSeenId = Number.parseInt(String(requestedSeenId || ""), 10);
-    const seenId = Number.isFinite(parsedSeenId) && parsedSeenId > 0 ? parsedSeenId : 0;
-    await ensureMailReadState(env);
-    const [latestRow, countRow, unreadRow] = await Promise.all([
-        env.DB.prepare(`SELECT id FROM raw_mails ORDER BY id DESC LIMIT 1`).first<{ id: number }>(),
-        env.DB.prepare(`SELECT COUNT(*) AS count FROM raw_mails`).first<{ count: number }>(),
-        seenId
-            ? env.DB.prepare(`SELECT COUNT(*) AS count FROM raw_mails m WHERE m.id > ?
-                AND NOT EXISTS(SELECT 1 FROM dashboard_mail_reads r WHERE ${MAIL_READ_MATCH})`)
-                .bind(seenId).first<{ count: number }>()
-            : Promise.resolve({ count: 0 }),
-    ]);
-
-    return {
-        latestId: latestRow?.id || null,
-        total: Number(countRow?.count || 0),
-        unreadCount: Number(unreadRow?.count || 0),
-        generatedAt: new Date().toISOString(),
-    };
-};
+export { getMailNotificationStatus } from "../mail-read-state";
 
 /** Read-only, bounded mail details for trusted service bindings (for example, the
  * 12306 calendar adapter). It deliberately returns parsed text and headers, not

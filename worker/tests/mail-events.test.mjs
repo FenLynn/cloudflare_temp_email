@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { ensureMailEvents, dispatchMailEvents, listPendingMailEvents, acknowledgeMailEvent, readMailEventReference, markMailEventRead } from '../src/mail-events.ts';
-import { MAIL_READ_MATCH } from '../src/mail-read-state.ts';
+import { MAIL_READ_MATCH, getMailNotificationStatus } from '../src/mail-read-state.ts';
 
 function fixture(t) {
   const db = new DatabaseSync(':memory:'); t.after(() => db.close());
@@ -45,4 +45,20 @@ test('reading a handled event preserves unrelated unread mail and cannot read a 
   db.exec("DELETE FROM raw_mails WHERE id=2; INSERT INTO raw_mails(id,address,message_id) VALUES(2,'owner@example.com','<replacement>')");
   assert.equal((await markMailEventRead(env, event.id)).ok, false);
   assert.deepEqual(unread(), [1, 2]);
+});
+
+test('initialized empty inbox counts new arrivals but metadata callers stay quiet', async t => {
+  const { db, env } = fixture(t);
+  const read = (id = 0, fromStart = true) => getMailNotificationStatus(env, id, fromStart);
+  assert.equal((await read()).unreadCount, 0);
+  db.exec("INSERT INTO raw_mails(id,address,message_id) VALUES(1,'owner@example.com','one')");
+  assert.equal((await read()).unreadCount, 1);
+  assert.equal((await getMailNotificationStatus(env, 0)).unreadCount, 0);
+  db.exec("INSERT INTO dashboard_mail_reads SELECT id,address,message_id,created_at,CURRENT_TIMESTAMP FROM raw_mails");
+  assert.equal((await read()).unreadCount, 0);
+  for(let i=2;i<=26;i++) db.prepare("INSERT INTO raw_mails(id,address,message_id) VALUES(?,'owner@example.com',?)").run(i,String(i));
+  assert.equal((await read()).unreadCount, 25);
+  assert.equal((await read(24,false)).unreadCount, 2);
+  assert.equal((await read(26,false)).unreadCount, 0);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM dashboard_mail_reads').get().n, 1);
 });

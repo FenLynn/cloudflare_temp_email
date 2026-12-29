@@ -358,8 +358,8 @@ export class DashboardMailEntrypoint extends WorkerEntrypoint<Bindings> {
 		return getMailNotifications(this.env, limit);
 	}
 
-	async getNotificationStatus(seenId = 0) {
-		return getMailNotificationStatus(this.env, seenId);
+	async getNotificationStatus(seenId = 0, countFromStart = false) {
+		return getMailNotificationStatus(this.env, seenId, countFromStart);
 	}
 
 	async getMailMessages(address: string, afterId = 0, limit = 20) {
