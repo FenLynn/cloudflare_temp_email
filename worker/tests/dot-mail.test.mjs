@@ -1,4 +1,6 @@
 import { manageDot, expireDotFiles } from '../src/dot-storage.ts'
+import { dotNotices } from '../src/dot-notices.ts'
+import { idleLimit } from '../src/dot-catalog.ts'
 import { indexKey, retention, resultStatus } from '../src/dot-catalog.ts'
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -65,6 +67,143 @@ function setup(t) {
   const tick=(deliver=m=>sent.push(m),check)=>runDueDot(bucket,domains,deliver,check)
   return {db,DB,seed,sent,send,read,bucket,objects,force,tick}
 }
+
+test('Dot notices are transient, scoped and receipts never cover a racing delivery',async t=>{
+  const f=setup(t);f.seed()
+  const {thread}=await f.send(cmd())
+  const headers='Subject: Re: '+f.sent[0].subject+'\r\n'
+  const reply=id=>acceptDotReply(f.DB,sender,raw(id,headers),f.bucket)
+  await reply('one');await reply('one');await reply('two')
+  const notices=()=>dotNotices(f.bucket)
+  assert.equal((await notices()).length,1)
+  assert.equal((await notices())[0].count,2)
+  assert.equal(JSON.stringify(await notices()).includes('任务完成'),false)
+  assert.equal((await f.read()).threads[0].firstUnread,2)
+  assert.equal((await dotNotices(f.bucket,{thread,seqs:[2]}))[0].first,3)
+  assert.equal((await dotNotices(f.bucket,{thread:'b'.repeat(32),seqs:[3]}))[0].first,3)
+  const original=f.bucket.put
+  let racing=true
+  f.bucket.put=async (...args)=>{
+    if (args[0]===indexKey && racing) {racing=false;await reply('three')}
+    return original(...args)
+  }
+  assert.equal((await dotNotices(f.bucket,{all:true}))[0].first,4)
+  assert.equal((await f.read()).messages.at(-1).unread,true)
+  await act(f,'deleteThread',{thread})
+  assert.deepEqual(await notices(),[])
+})
+
+test('180-day thread expiry, no renewal on reads or other sends, stale orphans only',async t=>{
+  const f=setup(t);f.seed()
+  let now=Date.now()
+  t.mock.method(Date,'now',()=>now)
+  const start=now
+  const {thread}=await f.send({...cmd(),text:'x'.repeat(6000)})
+  const old='dot/v2/t/'+thread+'/file/'+'f'.repeat(32)
+  const fresh=old.replace('/file/','/text/')
+  await f.bucket.put(old,'orphan')
+  await f.bucket.put('elsewhere/ordinary','untouched')
+  await acceptDotReply(f.DB,sender,raw('one','Subject: Re: '+f.sent[0].subject+'\r\n'),f.bucket)
+  now+=idleLimit-1
+  await dotNotices(f.bucket,{all:true})
+  const b=await f.send(cmd('2'))
+  const {version}=await f.read()
+  assert.equal((await f.read()).threads.length,2)
+  now++
+  assert.equal((await f.read({version})).threads.length,1)
+  assert.ok((await f.send(cmd('3',thread))).error)
+  await f.bucket.put(fresh,'in flight')
+  f.objects.get(fresh).uploaded=new Date(now)
+  await expireDotFiles(f.DB,f.bucket)
+  assert.equal(f.objects.has(old),false)
+  assert.equal(f.objects.has(fresh),true)
+  assert.equal(f.objects.has('elsewhere/ordinary'),true)
+  assert.equal((await f.read()).active,b.thread)
+  assert.equal((await view(f)).lastSweep.threads,1)
+  assert.equal((await view(f)).lastSweep.remaining,0)
+  assert.equal(textOf(f).includes('x'.repeat(6000)),false)
+  assert.equal((await view(f)).lastSweep.at,start+idleLimit)
+  now+=86400001
+  await expireDotFiles(f.DB,f.bucket)
+  assert.equal((await view(f)).orphans,0)
+})
+
+test('only a new message in this thread extends its long report, never its files',async t=>{
+  const f=setup(t);f.seed()
+  let now=Date.now()
+  t.mock.method(Date,'now',()=>now)
+  const {thread}=await f.send({...cmd(),text:'y'.repeat(5000),files:[file]})
+  now+=idleLimit-86400000
+  await acceptDotReply(f.DB,sender,raw('follow','Subject: Re: '+f.sent[0].subject+'\r\n'),f.bucket)
+  now+=86400001
+  await expireDotFiles(f.DB,f.bucket)
+  assert.equal((await f.read()).messages[0].body.length,5000)
+  assert.equal((await view(f)).files,0)
+  now+=idleLimit
+  await expireDotFiles(f.DB,f.bucket)
+  assert.equal(f.objects.size,1)
+  assert.deepEqual(await dotNotices(f.bucket),[])
+})
+
+test('expired queued uploads cannot be forced and failed physical erasure is retried',async t=>{
+  globalThis.FixedLengthStream=class extends TransformStream {constructor(){super()}}
+  t.after(()=>{delete globalThis.FixedLengthStream})
+  const f=setup(t); f.seed()
+  let now=Date.now()
+  t.mock.method(Date,'now',()=>now)
+  await f.send(cmd());await f.send(cmd('2'))
+  const next=cmd('3'), manifest=Buffer.from(JSON.stringify({...next,items:[{name:'sample.pdf',size:4}]}))
+  const stream=new Blob([manifest,'file']).stream()
+  const res=await sendDotUpload(f.DB,domains,stream,manifest.length,'https://files.example.test/share?file=',()=>assert.fail(),f.bucket)
+  assert.equal(res.state,'queued')
+  const {version,clearedFiles}=await f.read({thread:next.id})
+  assert.equal(clearedFiles,0)
+  const stored=[...f.objects.values()].find(o=>o.key.includes('/file/'))
+  assert.equal(stored.customMetadata.expiresAt,String(now+retention))
+  now+=retention
+  const expired=await f.read({thread:next.id,version})
+  assert.equal(expired.clearedFiles,1)
+  assert.equal(expired.messages[0].fileState,'expired')
+  assert.equal(await downloadDot(f.DB,f.bucket,3,0),null)
+  assert.ok((await f.force(next)).error)
+  assert.equal(f.sent.length,2)
+  const erase=f.bucket.delete
+  f.bucket.delete=async()=>{throw Error('interrupted deletion')}
+  await assert.rejects(expireDotFiles(f.DB,f.bucket),/interrupted/)
+  assert.equal((await view(f)).lastSweep.remaining,1)
+  f.bucket.delete=erase
+  now+=86400000
+  await expireDotFiles(f.DB,f.bucket)
+  assert.equal((await view(f)).lastSweep.remaining,0)
+  assert.equal(f.objects.size,1)
+  assert.equal((await f.read()).messages.at(-1).body,next.text)
+  await f.tick()
+  assert.equal(f.sent.length,2)
+})
+
+test('a racing delivery fences the daily cleanup before any object is erased',async t=>{
+  const f=setup(t);f.seed()
+  let now=Date.now()
+  t.mock.method(Date,'now',()=>now)
+  const {thread}=await f.send({...cmd(),text:'x'.repeat(6000)})
+  now+=idleLimit
+  const real=f.bucket.put
+  let raced=false
+  f.bucket.put=async (key,...args)=>{
+    if (!raced && key===indexKey) {
+      raced=true
+      const current=await (await f.bucket.get(indexKey)).json()
+      current.messages.push({...current.messages[0],seq:current.next++,state:'received',mid:'new',created:now-1,
+        nonce:'mail:new',body:'follow-up',textKey:undefined,textSize:undefined})
+      await real(indexKey,JSON.stringify(current))
+    }
+    return real(key,...args)
+  }
+  await assert.rejects(expireDotFiles(f.DB,f.bucket),/Concurrent/)
+  await expireDotFiles(f.DB,f.bucket)
+  assert.equal((await f.read({thread})).messages[0].body.length,6000)
+  assert.equal((await view(f)).lastSweep.threads,0)
+})
 
 test('only one exact outbound pair can be pinned; no user-selected SMTP destination', async t=>{
   const f=setup(t)
@@ -478,14 +617,15 @@ test('legacy MIME migration keeps full text, expires old files and verifies the 
   const thread='c'.repeat(32),key='dot/v1/'+crypto.randomUUID()
   const eml=['From: '+peer,'Content-Type: multipart/mixed; boundary=p','','--p','Content-Type: text/plain','','a'.repeat(120000),
     'end of report','--p','Content-Type: text/plain','Content-Disposition: attachment; filename=a.txt','','content','--p--',''].join('\r\n')
-  f.db.prepare("INSERT INTO dashboard_dot_messages VALUES(7,'mail:test',?,'title','received','old truncated text','<old@example.test>',1000000,NULL)").run(thread)
+  const received=Date.now()-3600000
+  f.db.prepare("INSERT INTO dashboard_dot_messages VALUES(7,'mail:test',?,'title','received','old truncated text','<old@example.test>',?,NULL)").run(thread,received)
   f.db.prepare("INSERT INTO dashboard_dot_assets VALUES('mail:test',?,?,NULL)").run(key,eml.length)
   await f.bucket.put(key,eml)
   let now=Date.now()
   t.mock.method(Date,'now',()=>now)
   const first=await f.read()
   assert.ok(first.messages[0].body.endsWith('end of report'))
-  assert.equal(first.messages[0].expiresAt,now+5*86400000)
+  assert.equal(first.messages[0].expiresAt,received+5*86400000)
   assert.equal((await view(f)).legacy.assets,1)
   now+=retention
   await expireDotFiles(f.DB,f.bucket)
@@ -497,6 +637,29 @@ test('legacy MIME migration keeps full text, expires old files and verifies the 
   assert.ok((await act(f,'deleteAll',{version:state.version})).verified)
   assert.equal((await view(f)).legacy.messages,0)
   assert.equal(f.objects.size,1)
+})
+
+test('unavailable legacy storage never prevents R2 cleanup, exact v1 rows are retried',async t=>{
+  const f=setup(t)
+  f.db.exec("CREATE TABLE dashboard_dot_link(id INTEGER PRIMARY KEY,sender TEXT,peer TEXT);"+
+    "CREATE TABLE dashboard_dot_messages(seq INTEGER PRIMARY KEY,nonce TEXT UNIQUE,thread TEXT,title TEXT,state TEXT,body TEXT,mid TEXT,created INTEGER,original TEXT);")
+  f.db.prepare('INSERT INTO dashboard_dot_link VALUES(1,?,?)').run(sender,peer)
+  let now=Date.now()
+  t.mock.method(Date,'now',()=>now)
+  f.db.prepare("INSERT INTO dashboard_dot_messages VALUES(8,'mail:old',?,'old','received',?,'<old@example.test>',?,NULL)")
+    .run('c'.repeat(32),'y'.repeat(5300),now-10)
+  await f.read()
+  await f.send({...cmd('a'),text:'z'.repeat(6000)})
+  now+=idleLimit
+  await assert.rejects(expireDotFiles({prepare(){throw Error('unavailable')}},f.bucket),/Residual/)
+  assert.equal(f.objects.size,1)
+  assert.equal((await f.read()).threads.length,0)
+  assert.equal((await view(f)).lastSweep.retryLegacy,true)
+  assert.equal((await view(f)).legacy.messages,1)
+  now+=86400000
+  await expireDotFiles(f.DB,f.bucket)
+  assert.equal((await view(f)).legacy.messages,0)
+  assert.equal((await view(f)).lastSweep.remaining,0)
 })
 
 test('partial deletion remains retryable without losing another thread',async t=>{
@@ -611,7 +774,7 @@ test('only explicit provider failure releases capacity; a reply never acknowledg
   assert.equal(page.threads[0].queuedCount,1)
 })
 
-test('staged attachments stay private until dispatch, new five-day lease, cleanup prevents dispatch',async t=>{
+test('staged attachments stay private until dispatch, original five-day limit, cleanup prevents dispatch',async t=>{
   globalThis.FixedLengthStream=class extends TransformStream {constructor(){super()}}
   t.after(()=>{delete globalThis.FixedLengthStream})
   const f=setup(t);f.seed()
@@ -628,7 +791,8 @@ test('staged attachments stay private until dispatch, new five-day lease, cleanu
   const a=await stage('a'), b=await stage('b'), c=await stage('c'), d=await stage('d')
   const stored=(await (await f.bucket.get(indexKey)).json()).messages[2]
   assert.equal(stored.links,undefined)
-  assert.equal(stored.expiresAt,undefined)
+  assert.equal(stored.expiresAt,stored.queuedAt+retention)
+  assert.equal(stored.expiresAt,Number(f.objects.get(stored.archive).customMetadata.expiresAt))
   assert.equal((await view(f)).orphans,0)
   const before=f.objects.size
   const cancel=()=>controlDotQueue(f.bucket,domains,()=>assert.fail(),{action:'cancel',id:b,thread:b})
@@ -640,7 +804,7 @@ test('staged attachments stay private until dispatch, new five-day lease, cleanu
   at(78);await f.tick()
   const link=f.sent.at(-1).text.split(base)[1]
   assert.equal((await (await readSharedFile(f.bucket,link,false)).text()),'file')
-  assert.equal((await f.read({thread:a})).messages[0].expiresAt,Date.now()+retention)
+  assert.equal((await f.read({thread:a})).messages[0].expiresAt,stored.created+retention)
   at(200);await f.tick()
   assert.equal(f.sent.length,3)
   assert.equal((await f.read()).queueCount,0)

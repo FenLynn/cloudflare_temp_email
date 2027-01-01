@@ -20,6 +20,8 @@ import { api as telegramApi } from './telegram_api'
 import i18n from './i18n';
 import { email } from './email';
 import { scheduled } from './scheduled';
+import { dotNotices, type Receipt } from './dot-notices';
+import { indexKey as dotIndexKey } from './dot-catalog';
 import { getPasswords, getBooleanValue, getStringArray, checkIsAdmin } from './utils';
 import { checkAccessControl } from './ip_blacklist';
 import { getMailNotifications, getMailNotificationStatus, getMailMessages, getMailMessage } from './admin_api/admin_mail_api';
@@ -310,6 +312,9 @@ export class DotQueueEntrypoint extends WorkerEntrypoint<Bindings> {
 }
 
 export class DashboardMailEntrypoint extends WorkerEntrypoint<Bindings> {
+    async dotNotices(read?:Receipt) {
+        return dotNotices(this.env.R2,read);
+    }
     // Internal service binding only. Never mount this as a public mail API.
     async getDotChat(input: Parameters<typeof readDot>[2]) {
         const c = { env:this.env } as Context<HonoCustomType>;
@@ -358,8 +363,12 @@ export class DashboardMailEntrypoint extends WorkerEntrypoint<Bindings> {
 		return getMailNotifications(this.env, limit);
 	}
 
-	async getNotificationStatus(seenId = 0, countFromStart = false) {
-		return getMailNotificationStatus(this.env, seenId, countFromStart);
+	async getNotificationStatus(seenId = 0, countFromStart = false, includeDot = false) {
+		const mail = getMailNotificationStatus(this.env, seenId, countFromStart);
+		if (!includeDot || !this.env.R2) return mail;
+		const pulse = this.env.R2.head(dotIndexKey).then(obj=>obj?.customMetadata?.unread || '').catch(()=>undefined);
+		const [status,dotPulse] = await Promise.all([mail,pulse]);
+		return {...status,dotPulse};
 	}
 
 	async getMailMessages(address: string, afterId = 0, limit = 20) {

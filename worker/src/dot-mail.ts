@@ -1,4 +1,6 @@
 import PostalMime from 'postal-mime';
+import { archiveDeadline, effectiveMessages, idleLimit } from './dot-catalog.ts';
+import { notices } from './dot-notices.ts';
 import { parseUpload, archiveUpload, activateLinks, type Upload } from './dot-transfer.ts';
 import { attempted, estimates, queueTime, slots, windowMs } from './dot-window.ts';
 import { prepareDotFiles, type DotFile, type DeliveryFile } from './dot-files.ts';
@@ -33,7 +35,7 @@ export async function downloadDot(db:D1Database,bucket:R2Bucket|undefined,seq:nu
     if (!bucket || !Number.isSafeInteger(seq) || seq<1) return null;
     const {data}=await catalog(db,bucket);
     const m=data.messages.find(x=>x.seq===seq);
-    if (!m?.archive || (m.state!=='queued' && (!m.expiresAt || m.expiresAt<=Date.now()))) return null;
+    if (!m?.archive || archiveDeadline(m)<=Date.now()) return null;
     const key=safeKey(m,m.archive);
     if (m.state==='received') return index===undefined ? (await bucket.get(key))?.body??null : null;
     if (index===undefined || !Number.isInteger(index) || index<0 || !m.files?.[index]) return null;
@@ -79,14 +81,15 @@ export async function acceptDotReply(db:D1Database,recipient:string,raw:string|A
         .filter((value):value is string=>!!value && messageId.test(value)).slice(0,12);
     const subject=(mail.subject||'').replace(/\s+/g,' ').trim();
     const tag=subject.match(/\[Dot-([a-f0-9]{16})\]/i)?.[1]?.toLowerCase();
-    const reference=refs.map(ref=>snap.data.messages.find(m=>m.mid===ref && (attempted(m)||m.state==='received'))).find(Boolean);
+    const live=effectiveMessages(snap.data.messages);
+    const reference=refs.map(ref=>live.find(m=>m.mid===ref && (attempted(m)||m.state==='received'))).find(Boolean);
     let parent=reference;
     if (!parent && tag) {
-        const hits=snap.data.messages.filter(m=>m.thread.startsWith(tag) && (attempted(m)||m.state==='received'));
+        const hits=live.filter(m=>m.thread.startsWith(tag) && (attempted(m)||m.state==='received'));
         if (new Set(hits.map(m=>m.thread)).size===1) parent=hits[0];
     }
     const m:Letter={seq:0,nonce,thread:parent?.thread||uuid(),title:parent?.title||subject.slice(0,60)||'Dot 来信',
-        state:'received',mid,created:Date.now()};
+        state:'received',unread:true,mid,created:Date.now()};
     const text=plainText(mail);
     await saveText(bucket,m,text || (mail.attachments.length ? '' : '邮件没有可显示的正文'));
     if (mail.attachments.length) {
@@ -132,9 +135,12 @@ export async function acceptDotReply(db:D1Database,recipient:string,raw:string|A
 export async function readDot(db:D1Database,domains:string[],input:Query,bucket?:R2Bucket) {
     if (!bucket) return {error:'Dot 存储暂不可用'};
     if (input.thread && !taskKey.test(input.thread)) return {error:'任务编号无效'};
-    if (input.version && !input.before && !input.original && (await bucket.head(indexKey))?.etag===input.version)
-        return {unchanged:true};
-    const {data,etag}=await catalog(db,bucket);
+    if (input.version && !input.before && !input.original) {
+        const head=await bucket.head(indexKey);
+        if (head?.etag===input.version && Number(head.customMetadata?.expiry)>Date.now()) return {unchanged:true};
+    }
+    const {data:stored,etag}=await catalog(db,bucket);
+    const data={...stored,messages:effectiveMessages(stored.messages)};
     const pair=data.pair||await discover(db,domains);
     if (!pair) return unavailable;
     if (input.original) {
@@ -168,10 +174,16 @@ export async function readDot(db:D1Database,domains:string[],input:Query,bucket?
         if (recentSends.length>2) recentSends.pop();
     }
     const recentSentAt=recentSends.map(x=>x.at);
+    const unread=new Map(notices(data).map(n=>[n.thread,n]));
     const threads=Array.from(latest.values(),({last:{thread,title,state,created,seq,resultStatus},...counts})=>
-        ({thread,title,state,created,seq,resultStatus,...counts})).sort((a,b)=>b.seq-a.seq);
+        ({thread,title,state,created,seq,resultStatus,...counts,unread:unread.get(thread)?.count||0,
+            firstUnread:unread.get(thread)?.first})).sort((a,b)=>b.seq-a.seq);
     const active=input.thread===undefined ? threads[0]?.thread||'' : latest.has(input.thread) ? input.thread : '';
-    const all=data.messages.filter(m=>m.thread===active && (!input.before || m.seq<input.before));
+    // Receipt and sweep bookkeeping also change the ETag. Only discarded archives
+    // need to invalidate an open preview or an older page of this conversation.
+    const selected=data.messages.filter(m=>m.thread===active);
+    const clearedFiles=selected.filter(m=>m.cleared || (m.archive && archiveDeadline(m)<=Date.now())).length;
+    const all=input.before ? selected.filter(m=>m.seq<input.before!) : selected;
     // Keep large reports intact; use the existing "earlier" cursor for the next batch.
     let cost=0, start=all.length;
     while (start>0 && all.length-start<40) {
@@ -183,14 +195,14 @@ export async function readDot(db:D1Database,domains:string[],input:Query,bucket?
     const messages=[];
     for (const m of recent) {
         const incoming=m.state==='received';
-        const live=m.archive && (m.state==='queued' || (m.expiresAt && m.expiresAt>Date.now()));
+        const live=m.archive && archiveDeadline(m)>Date.now();
         messages.push({seq:m.seq,thread:m.thread,state:m.state,created:m.created,body:await loadText(bucket,m),
-            due:times.get(m.seq),forced:m.forced,
+            due:times.get(m.seq),forced:m.forced,unread:m.unread===true,
             requestId:incoming?undefined:m.nonce,replied:incoming?undefined:replied(m),resultStatus:m.resultStatus,hasOriginal:!!(incoming&&live),
-            archiveBytes:live?m.bytes:undefined,fileCount:live?m.count:undefined,files:live?m.files:undefined,expiresAt:m.expiresAt,
+            archiveBytes:live?m.bytes:undefined,fileCount:live?m.count:undefined,files:live?m.files:undefined,expiresAt:live?archiveDeadline(m):m.expiresAt,
             fileState:live?'available':m.archive?'expired':m.cleared});
     }
-    return {channel:channel(pair),active,threads,messages,recentSentAt,recentSends,older:all.length>recent.length,version:etag,
+    return {channel:channel(pair),active,threads,messages,recentSentAt,recentSends,older:all.length>recent.length,version:etag,clearedFiles,
         queueCount:times.size,windowMs,reservations:data.messages.filter(m=>attempted(m) && m.created>Date.now()-windowMs)
             .map(m=>({at:m.created,confirmed:replied(m)})).sort((a,b)=>b.at-a.at).slice(0,2),
         fileAccess:true,attachmentsEnabled:true,linkOnly:true,storageEnabled:true,retentionDays:5};
@@ -224,7 +236,8 @@ export async function sendDot(db:D1Database,domains:string[],input:Command,deliv
     const pair=snap.data.pair||await discover(db,domains);
     if (!pair || channel(pair)!==input.channel || !domains.includes(pair.sender.split('@')[1])) return unavailable;
     const parent=input.thread ? snap.data.messages.findLast(m=>m.thread===input.thread) : undefined;
-    if (input.thread&&!parent) return {error:'任务不存在，请刷新'};
+    if (input.thread && (!parent || !effectiveMessages(snap.data.messages).some(m=>m.thread===input.thread)))
+        return {error:'任务已到期或不存在，请刷新'};
     const thread=parent?.thread||input.id;
     const title=parent?.title||Array.from(input.text.trim().replace(/\s+/g,' ')||upload?.files[0].name||transfer?.upload.files[0].name||'附件').slice(0,40).join('');
     const mid='<dot-'+input.id+'@'+pair.sender.split('@')[1]+'>';
@@ -251,7 +264,7 @@ export async function sendDot(db:D1Database,domains:string[],input:Command,deliv
     // Claim before handing the message to the provider. Never replay the send on a lost response.
     const claimed=await change<Claim|null>(bucket,snap,data=>{
         if ((data.pair && channel(data.pair)!==input.channel) || data.messages.some(x=>x.nonce===m.nonce) ||
-            (parent && !data.messages.some(x=>x.thread===thread))) return {result:null};
+            (parent && !effectiveMessages(data.messages).some(x=>x.thread===thread))) return {result:null};
         data.pair=pair;
         const item={...m,seq:data.next++,created:Date.now()};
         const {second}=slots(data);
@@ -347,15 +360,16 @@ export async function controlDotQueue(bucket:R2Bucket,domains:string[],deliver:D
 async function dispatch(bucket:R2Bucket,snap:Snapshot,row:Letter,domains:string[],deliver:Delivery,force=false) {
     const pair=snap.data.pair;
     if (!pair || !domains.includes(pair.sender.split('@')[1])) return {error:'发信配置已变化'};
-    const body=row.textKey ? await bucket.get(safeKey(row,row.textKey)) : null;
+    const expired=(m:Letter)=>m.created+idleLimit<=Date.now() || (!!m.archive && archiveDeadline(m)<=Date.now());
+    const body=row.textKey && !expired(row) ? await bucket.get(safeKey(row,row.textKey)) : null;
     const text=body ? await body.text() : row.body;
-    const missing=typeof text!=='string' || (row.textKey && body?.size!==row.textSize) ||
+    const missing=expired(row) || typeof text!=='string' || (row.textKey && body?.size!==row.textSize) ||
         (row.archive && (!row.staged || (await bucket.head(safeKey(row,row.archive)))?.size!==row.bytes));
     const result=await change<Claim|null>(bucket,snap,data=>{
         const m=data.messages.find(x=>x.seq===row.seq && x.nonce===row.nonce && x.thread===row.thread);
         if (!m || m.state!=='queued' || !data.pair || channel(data.pair)!==channel(pair)) return {result:null};
         if (!force && (data.messages.find(x=>x.state==='queued')!==m || queueTime(data)>Date.now())) return {result:null};
-        if (missing) {
+        if (missing || expired(m)) {
             m.state='incomplete';
             delete m.staged;
             if (m.archive) m.expiresAt=Date.now();
@@ -364,7 +378,8 @@ async function dispatch(bucket:R2Bucket,snap:Snapshot,row:Letter,domains:string[
         if (force) m.forced=true;
         return {result:claim(data,m),write:true};
     });
-    if (!result) return missing ? {error:'正文或附件不完整，已停止发送'} : stale;
+    if (!result) return expired(row) ? {error:'正文或附件已到期，已停止发送'} :
+        missing ? {error:'正文或附件不完整，已停止发送'} : stale;
     return submit(bucket,pair,result,text!,deliver);
 }
 

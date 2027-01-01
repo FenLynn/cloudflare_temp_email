@@ -35,6 +35,13 @@ export async function legacyLink(db:D1Database) {
     return pinned(db,await tables(db));
 }
 
+// Used only to resume an interrupted v1 cleanup. No second list of task IDs is kept.
+export async function legacyCleanupRows(db:D1Database) {
+    if (!(await tables(db)).has(messages)) return [];
+    return (await db.prepare('SELECT seq,thread,created FROM dashboard_dot_messages')
+        .all<{seq:number;thread:string;created:number}>()).results;
+}
+
 export async function migrateLegacy(db:D1Database, save:(row:LegacyRow)=>Promise<void>) {
     const schema = await tables(db);
     if (!schema.has(messages)) return;

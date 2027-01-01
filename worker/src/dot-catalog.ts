@@ -5,7 +5,7 @@ import { nextWake } from './dot-window.ts';
 export type Pair = { sender:string; peer:string };
 export type Letter = {
     seq:number; thread:string; state:string; title:string; created:number; mid:string; nonce:string;
-    body?:string; textKey?:string; textSize?:number; legacy?:boolean; replied?:boolean;
+    body?:string; textKey?:string; textSize?:number; legacy?:boolean; replied?:boolean; unread?:boolean;
     archive?:string; bytes?:number; count?:number; expiresAt?:number; cleared?:'expired'|'cleared';
     staged?:{base:string;hashes:string[]};
     queuedAt?:number; forced?:boolean;
@@ -14,11 +14,35 @@ export type Letter = {
     links?:{index:number;digest:string}[];
     files?:{name:string;size:number;type:string;linked?:boolean}[]; resultStatus?:string;
 };
-export type Catalog = { pair:Pair|null; next:number; messages:Letter[] };
+export type SweepReport = {at:number; threads:number; files:number; orphans:number; freedBytes:number; remaining:number; retryLegacy?:boolean};
+export type Catalog = { pair:Pair|null; next:number; messages:Letter[]; lastSweep?:SweepReport };
 export type Snapshot = { data:Catalog; etag:string };
 export const prefix = 'dot/v2/';
 export const indexKey = prefix + 'catalog.json';
 export const retention = 5 * 86400000;
+export const idleLimit = 180 * 86400000;
+// Only message creation/dispatch advances a conversation. Receipt, polling,
+// metadata and unrelated catalog changes must never renew its lease.
+export function deadlines(messages:Letter[]) {
+    const until=new Map<string,number>();
+    for (const m of messages) {
+        if (!Number.isSafeInteger(m.created) || m.created<=0) throw Error('Invalid Dot timestamp');
+        until.set(m.thread,Math.max(until.get(m.thread)||0,m.created+idleLimit));
+    }
+    return until;
+}
+export function archiveDeadline(m:Letter) {
+    if (!m.archive) return 0;
+    const end=(m.queuedAt || m.created)+retention;
+    return Math.min(end,m.expiresAt ?? end);
+}
+export function storedUntil(m:Letter,until:Map<string,number>) {
+    return Math.min(until.get(m.thread)!,archiveDeadline(m)||Infinity);
+}
+export function effectiveMessages(messages:Letter[],now=Date.now()) {
+    const until=deadlines(messages);
+    return messages.filter(m=>until.get(m.thread)!>now);
+}
 export const taskKey = /^[a-f0-9]{32}$/;
 export const uuid = () => crypto.randomUUID().replaceAll('-','');
 export const sizeOf = (s:string) => new TextEncoder().encode(s).length;
@@ -66,7 +90,7 @@ export async function saveFile(bucket:R2Bucket,m:Letter,bytes:Uint8Array,count:n
     m.bytes = bytes.byteLength;
     m.count = count;
     m.expiresAt = created + retention;
-    if (!await bucket.put(m.archive,bytes)) throw Error('Unable to store files');
+    if (!await bucket.put(m.archive,bytes,{customMetadata:{expiresAt:String(m.expiresAt)}})) throw Error('Unable to store files');
 }
 
 // R2 conditional writes serialize updates across isolates. A retry never runs a mail transport.
@@ -75,8 +99,18 @@ export async function commit(bucket:R2Bucket,snap:Snapshot) {
     for (let i=0;;i++) {
         try {
             const due=nextWake(snap.data);
-            return await bucket.put(indexKey,JSON.stringify(snap.data),{onlyIf,
-                customMetadata:due ? {due:String(due)} : {}});
+            const customMetadata:Record<string,string>={};
+            if (due) customMetadata.due=String(due);
+            const until=deadlines(snap.data.messages);
+            let expiry=Infinity;
+            let unread=0,count=0;
+            for (const m of snap.data.messages) {
+                if (m.unread && m.state==='received') {unread=Math.max(unread,m.seq); count++;}
+                expiry=Math.min(expiry,storedUntil(m,until));
+            }
+            if (unread) customMetadata.unread=unread+'-'+count;
+            if (Number.isFinite(expiry)) customMetadata.expiry=String(expiry);
+            return await bucket.put(indexKey,JSON.stringify(snap.data),{onlyIf,customMetadata});
         } catch (err) {
             if (i>=2 || !/429|rate.?limit|too many requests/i.test(String(err))) throw err;
             await new Promise(resolve=>setTimeout(resolve,1050));
@@ -94,7 +128,6 @@ export async function catalog(db:D1Database,bucket:R2Bucket):Promise<Snapshot> {
     const ready=await readIndex(bucket);
     if (ready) return ready;
     const data:Catalog = {pair:await legacyLink(db),next:1,messages:[]};
-    const start=Date.now();
     // Import only on first access. Keep the old objects addressable until expiry or explicit deletion.
     await migrateLegacy(db, async row=>{
         const {seq,nonce,thread,state,title,created,mid}=row;
@@ -104,7 +137,7 @@ export async function catalog(db:D1Database,bucket:R2Bucket):Promise<Snapshot> {
         if (row.objectKey) {
             if (!oldKey(row.objectKey)) throw Error('Invalid old Dot object key');
             m.archive=row.objectKey;
-            m.expiresAt=start+retention;
+            m.expiresAt=m.created+retention;
             if (state==='received') {
                 const obj=await bucket.get(m.archive);
                 if (obj) {
@@ -121,7 +154,7 @@ export async function catalog(db:D1Database,bucket:R2Bucket):Promise<Snapshot> {
         } else if (state==='received' && row.original) {
             const mail=await PostalMime.parse(row.original);
             text=plainText(mail)||text;
-            if (mail.attachments.length) await saveFile(bucket,m,new TextEncoder().encode(row.original),mail.attachments.length,start);
+                if (mail.attachments.length) await saveFile(bucket,m,new TextEncoder().encode(row.original),mail.attachments.length,m.created);
         }
         await saveText(bucket,m,text);
         data.messages.push(m);

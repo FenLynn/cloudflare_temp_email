@@ -1,6 +1,7 @@
 import { byThread, catalog, commit, indexKey, newKey, oldKey, readIndex, safeKey, sizeOf, taskKey,
     type Letter, type Snapshot } from './dot-catalog.ts';
-import { clearLegacy, clearAllLegacy, clearLegacyFiles, inspectLegacy } from './dot-legacy.ts';
+import { clearLegacy, clearAllLegacy, clearLegacyFiles, inspectLegacy, legacyCleanupRows } from './dot-legacy.ts';
+import { deadlines, archiveDeadline, change, idleLimit, retention, type SweepReport } from './dot-catalog.ts';
 
 type Action = 'storage'|'clearFiles'|'clearAllFiles'|'deleteThread'|'deleteAll'|'cleanOrphans';
 type Command = {action:Action;thread?:string;seq?:number;confirm?:boolean;version?:string};
@@ -49,9 +50,14 @@ function inspect(snap:Snapshot,found:Objects) {
     const orphanList=unused(snap,found);
     const orphanBytes=sum(orphanList);
     const bytes=sum([...found.values()]);
-    return {threads:[...groups.values()].sort((a,b)=>b.bytes-a.bytes),messages:snap.data.messages.length,
+    const until=deadlines(snap.data.messages);
+    const stalled=snap.data.messages.filter(m=>m.state==='queued' && Date.now()-m.created>86400000).length;
+    return {threads:[...groups.values()].filter(g=>until.get(g.thread)!>Date.now())
+            .map(g=>({...g,expiresAt:until.get(g.thread)})).sort((a,b)=>b.bytes-a.bytes),
+        messages:snap.data.messages.length,stalled,indexBytes:found.get(indexKey)?.size||0,
+        lastSweep:snap.data.lastSweep,idleDays:idleLimit/86400000,
         textBytes:bytes-fileBytes-orphanBytes,files,fileBytes,bytes,orphans:orphanList.length,
-        orphanBytes,missing,version:snap.etag,retentionDays:5};
+        orphanBytes,missing,version:snap.etag,retentionDays:retention/86400000};
 }
 
 async function erase(bucket:R2Bucket,list:string[]) {
@@ -180,11 +186,84 @@ export async function manageDot(db:D1Database,bucket:R2Bucket|undefined,cmd:Comm
     }
 }
 
-// Daily, independent of the ordinary mailbox's cleanup switches. Retrieval also
-// checks the exact five-day deadline, even between sweeps.
+// Daily. The catalog is the ownership record. Commit the exact selection before
+// erasing immutable random keys. If another delivery wins, rescan next tick.
 export async function expireDotFiles(db:D1Database,bucket:R2Bucket) {
     const snap=await readIndex(bucket);
-    if (!snap || !snap.data.messages.some(m=>m.expiresAt && m.expiresAt<=Date.now())) return;
-    const result=await remove(db,bucket,snap,{action:'clearAllFiles'},true);
-    if ('error' in result) throw Error('Incomplete Dot expiry');
+    const now=Date.now();
+    const found=await objects(bucket);
+    if (!snap) {
+        // No catalog yet: legacy objects can still be awaiting migration.
+        if (found.has(indexKey) || await bucket.head(indexKey)) return;
+        await erase(bucket,[...found.values()].filter(o=>newKey(o.key) &&
+            o.uploaded.getTime()<now-86400000).map(o=>o.key));
+        return;
+    }
+    if (found.get(indexKey)?.etag!==snap.etag) throw Error('Dot catalog changed during cleanup');
+    const until=deadlines(snap.data.messages);
+    const expired=new Set([...until].filter(([,time])=>time<=now).map(([id])=>id));
+    const orphaned=unused(snap,found).filter(o=>o.uploaded.getTime()<now-86400000);
+    const drop=new Set(orphaned.map(o=>o.key));
+    const oldThreads=new Set<string>(),oldFiles:number[]=[];
+    let files=0;
+    for (const m of snap.data.messages) {
+        if (expired.has(m.thread)) {
+            if (m.legacy) oldThreads.add(m.thread);
+            for (const k of keys(m)) drop.add(k);
+            if (m.archive) files+=m.count||1;
+        } else if (m.archive && archiveDeadline(m)<=now) {
+            if (m.legacy) oldFiles.push(m.seq);
+            drop.add(safeKey(m,m.archive));
+            files+=m.count||1;
+            if (m.state==='queued') m.state='incomplete';
+            forgetFile(m,true);
+        }
+    }
+    snap.data.messages=snap.data.messages.filter(m=>!expired.has(m.thread));
+    if (snap.data.messages.some(m=>keys(m).some(k=>drop.has(k)))) throw Error('Shared Dot object');
+    if ((await bucket.head(indexKey))?.etag!==snap.etag) throw Error('Dot cleanup needs retry');
+    const retry=snap.data.lastSweep?.retryLegacy;
+    const report:SweepReport={at:now,threads:expired.size,files,orphans:orphaned.length,freedBytes:0,remaining:drop.size};
+    if (retry || oldThreads.size || oldFiles.length) {
+        report.retryLegacy=true;
+        report.remaining++;
+    }
+    snap.data.lastSweep=report;
+    if (!await commit(bucket,snap)) throw Error('Concurrent Dot change, cleanup deferred');
+    if (!report.remaining) return;
+    await erase(bucket,[...drop]);
+    // Never let a v1 ambiguity block expiration of R2 data. Only re-scan v1
+    // following an interrupted cleanup, and never delete a still-active thread.
+    if (report.retryLegacy) {
+        try {
+            if (retry) {
+                const live=new Set(snap.data.messages.map(m=>m.thread));
+                const old=new Map<string,number>();
+                for (const row of await legacyCleanupRows(db)) {
+                    if (row.created+retention<=now) oldFiles.push(row.seq);
+                    old.set(row.thread,Math.max(row.created,old.get(row.thread)||0));
+                }
+                for (const [id,last] of old) if (!live.has(id) && last+idleLimit<=now) oldThreads.add(id);
+            }
+            let pending=oldFiles.length ? (await clearLegacyFiles(db,[...new Set(oldFiles)])).remaining : 0;
+            for (const id of oldThreads) pending+=(await clearLegacy(db,id,'delete')).remaining;
+            if (!pending) {
+                report.remaining--;
+                delete report.retryLegacy;
+            }
+        } catch { /* The retry flag and outstanding count survive until verified. */ }
+    }
+    const after=await objects(bucket);
+    const check=await readIndex(bucket);
+    if (!check) throw Error('Missing Dot catalog');
+    for (const key of drop) if (!after.has(key)) {
+        report.remaining--;
+        report.freedBytes+=found.get(key)?.size||0;
+    }
+    await change(bucket,check,data=>{
+        if (data.lastSweep?.at!==now) return {result:null};
+        data.lastSweep=report;
+        return {result:null,write:true};
+    });
+    if (report.remaining) throw Error('Residual Dot objects');
 }

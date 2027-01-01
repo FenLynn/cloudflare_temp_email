@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { byThread, readIndex, retention, safeKey, uuid, type Letter } from './dot-catalog.ts';
+import { archiveDeadline, byThread, readIndex, retention, safeKey, uuid, type Letter } from './dot-catalog.ts';
 import { fileType } from './dot-files.ts';
 
 const digest = (value:string) => createHash('sha256').update(value).digest('hex');
@@ -44,7 +44,8 @@ export async function archiveUpload(bucket:R2Bucket,m:Letter,u:Upload,base:strin
     const hashes:string[]=[];
     const stream=new FixedLengthStream(u.total);
     const writer=stream.writable.getWriter();
-    const stored=bucket.put(m.archive,stream.readable);
+    m.expiresAt=m.created+retention;
+    const stored=bucket.put(m.archive,stream.readable,{customMetadata:{expiresAt:String(m.expiresAt)}});
     const pump=async()=>{
         let chunk=u.first;
         for (const file of u.files) {
@@ -84,7 +85,8 @@ export function activateLinks(m:Letter) {
     if (!m.staged) return '';
     const {base,hashes}=m.staged;
     if (!m.archive || !m.files?.length || m.files.length!==hashes.length) throw Error('Incomplete archive');
-    m.expiresAt=m.created+retention;
+    m.expiresAt=archiveDeadline(m);
+    if (m.expiresAt<=Date.now()) throw Error('Expired Dot upload');
     m.links=[];
     const lines=m.files.map((file,index)=>{
         const ticket=randomBytes(32).toString('hex');
@@ -103,7 +105,7 @@ export async function readSharedFile(bucket:R2Bucket|undefined,ticket:string,hea
     const hash=digest(ticket);
     const snap=await readIndex(bucket);
     const m=snap?.data.messages.find(item=>item.links?.some(l=>l.digest===hash));
-    if (!m?.archive || !m.expiresAt || m.expiresAt<=Date.now() || m.state==='received' || m.legacy) return null;
+    if (!m?.archive || !m.expiresAt || archiveDeadline(m)<=Date.now() || m.state==='received' || m.legacy) return null;
     const index=m.links!.find(l=>l.digest===hash)!.index;
     const file=m.files?.[index];
     if (!file?.linked || !Number.isSafeInteger(index) || index<0) return null;
